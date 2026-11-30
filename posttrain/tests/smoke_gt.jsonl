@@ -1,0 +1,2 @@
+{"id": "box_cone", "code": "import bpy\nbpy.ops.mesh.primitive_cube_add(size=1, location=(0,0,0.5))\nbpy.ops.mesh.primitive_cone_add(radius1=0.4, depth=0.8, location=(0,0,1.4))\n", "license": "CC0"}
+{"id": "torus", "code": "import bpy\nbpy.ops.mesh.primitive_torus_add(major_radius=1, minor_radius=0.25)\n", "license": "CC0"}
