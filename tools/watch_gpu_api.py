@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import random
 import sys
 import time
@@ -35,6 +36,7 @@ except ImportError:
 
 API = "https://colaboratory.googleapis.com"
 SCOPES = ["https://www.googleapis.com/auth/colaboratory"]
+DEFAULT_QUOTA_PROJECT = "text2asset-colab-701934"
 ROOT = Path(__file__).resolve().parent.parent
 LOG_FILE = ROOT / "watch_gpu_api.log"
 CONN_FILE = ROOT / ".colab_runtime.json"
@@ -52,8 +54,9 @@ def log(msg: str) -> None:
 
 
 def session(quota_project: str | None) -> AuthorizedSession:
+    qp = quota_project or os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT") or DEFAULT_QUOTA_PROJECT
     try:
-        creds, _ = google.auth.default(scopes=SCOPES, quota_project_id=quota_project)
+        creds, _ = google.auth.default(scopes=SCOPES, quota_project_id=qp)
     except google.auth.exceptions.DefaultCredentialsError as e:
         raise Fatal(f"Chưa có ADC. Chạy lệnh gcloud trong docstring trước.\n{e}")
     return AuthorizedSession(creds)
@@ -198,7 +201,8 @@ def main() -> int:
     p.add_argument("--max-hours", type=float, default=12)
     p.add_argument("--high-mem", action="store_true")
     p.add_argument("--fallback", default=None, help="GPU dự phòng khi hết giờ, vd L4")
-    p.add_argument("--quota-project", default=None, help="GCP project tính quota nếu API đòi")
+    p.add_argument("--quota-project", default=None,
+                   help="GCP project tính quota (mặc định: GOOGLE_CLOUD_QUOTA_PROJECT hoặc text2asset-colab-701934)")
     p.add_argument("--list", action="store_true", help="liệt kê runtimespecs rồi thoát")
     p.add_argument("--release", action="store_true", help="xóa runtime --name rồi thoát")
     a = p.parse_args()

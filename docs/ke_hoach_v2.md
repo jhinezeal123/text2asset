@@ -138,3 +138,6 @@ Mỗi vòng tách rời sinh và train → không cần nạp vLLM và trainer c
 - Không train trên `heldout/` hay 3DCodeBench dưới bất kỳ hình thức nào.
 - Chạy trên Colab chỉ cho Mốc 0 và các thử nghiệm ngắn (lưu checkpoint lên Drive); RFT/GRPO nhiều ngày nên chạy trên máy A100 thuê riêng.
 - Kiểm tra điều khoản sử dụng trước khi dùng output của bất kỳ model/API nào làm dữ liệu train.
+- **Tách việc CPU khỏi GPU & lập lịch song song (CPU-first / CPU+GPU overlap):**
+  - Mọi bước chỉ dùng CPU/mạng (lọc Blender `--exec-filter`, tải/đóng gói dataset ảnh, render Blender & chấm điểm `score.py`) phải chạy trước trên **runtime CPU** (`--gpu CPU` / Kaggle CPU) và lưu cache (`exec_ok.json`, tar/Drive).
+  - Khi đang giữ runtime GPU, chỉ chạy tác vụ GPU (`train`, `eval_adapter.py` với `GEN_ONLY=1`); nếu bắt buộc có việc CPU nhẹ đi kèm (cài Blender, render GT, tải dữ liệu vòng sau) thì chạy **song song ở tiến trình nền** trong lúc GPU đang bận, rồi giải phóng GPU ngay khi bước GPU xong.

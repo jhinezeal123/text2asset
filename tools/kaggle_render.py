@@ -18,7 +18,12 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-GEN_DIRS = [ROOT / "results" / "phase0_sync" / "gen", ROOT / "results" / "phase0" / "gen"]
+GEN_DIRS = [
+    ROOT / "results" / "eval_sft" / "eval" / "gen",
+    ROOT / "results" / "eval_sft" / "gen",
+    ROOT / "results" / "phase0_sync" / "gen",
+    ROOT / "results" / "phase0" / "gen",
+]
 CODE = ["blender_exec.py", "exec_runner.py", "score.py", "data_prep.py"]
 
 REMOTE = r'''
@@ -54,7 +59,8 @@ sh(f"python {C}/score.py --work {W} --gen-manifest")
 sh(f"python {C}/exec_runner.py --blender /tmp/blender/blender --manifest {W}/manifest_gen.jsonl --render --timeout 240 --threads 2 --label gen", check=False)
 sh(f"python {C}/score.py --work {W} --score", check=False)
 
-# --- sheet so sánh: hàng = đề, cột = GT + từng model (2 góc nhìn mỗi cột)
+# --- sheet so sánh + phân tách Held-out vs Seen-category
+import re as _re
 from PIL import Image, ImageDraw, ImageFont
 rows = {}
 pj = f"{W}/results/per_sample.jsonl"
@@ -64,38 +70,97 @@ try:
     font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 13)
 except Exception:
     font = ImageFont.load_default()
-cell, lab, head = 150, 170, 40
-views = ["view_045.png", "view_225.png"]
-cols = [("GT", f"{W}/render/gt", None)] + [(c["label"], f"{W}/render/{c['tag']}/{c['group']}", (c["tag"], c["group"])) for c in cfg["cols"]]
-tasks = cfg["tasks"]
-S = Image.new("RGB", (lab + cell * 2 * len(cols), head + cell * len(tasks)), "white"); d = ImageDraw.Draw(S)
-for ci, (name, _, key) in enumerate(cols):
-    x = lab + ci * 2 * cell
-    d.text((x + 6, 6), name, fill="black", font=font)
-    if key:
-        sel = [r for (t, g, _), r in rows.items() if (t, g) == key]
-        if sel:
-            ok = sum(r["ok"] for r in sel); iou = sum((r.get("iou") or 0) for r in sel) / len(sel)
-            d.text((x + 6, 22), f"chạy {ok}/{len(sel)}  IoU {iou:.2f}", fill="black", font=font)
-    d.line((x, 0, x, S.height), fill=(200, 200, 200))
-for ri, t in enumerate(tasks):
-    y = head + ri * cell
-    d.line((0, y, S.width, y), fill=(220, 220, 220))
-    d.text((6, y + cell // 2 - 8), t.replace("_seed0", ""), fill="black", font=font)
-    for ci, (name, base, key) in enumerate(cols):
+
+held_set = set(cfg.get("heldout") or [])
+def _cat(tid):
+    return _re.sub(r"Factory$", "", tid.rsplit("_seed", 1)[0])
+
+tasks = sorted(cfg["tasks"], key=lambda t: (_cat(t) not in held_set, t))
+
+def draw_sheet(sub_cols, out_path):
+    cell, lab, head = 150, 210, 44
+    views = ["view_045.png", "view_225.png"]
+    cols = [("GT", f"{W}/render/gt", None)] + [(c["label"], f"{W}/render/{c['tag']}/{c['group']}", (c["tag"], c["group"])) for c in sub_cols]
+    S = Image.new("RGB", (lab + cell * 2 * len(cols), head + cell * len(tasks)), "white"); d = ImageDraw.Draw(S)
+    for ci, (name, _, key) in enumerate(cols):
         x = lab + ci * 2 * cell
-        r = rows.get((*key, t)) if key else None
-        for vi, v in enumerate(views):
-            p = f"{base}/{t}/{v}"
-            if os.path.exists(p):
-                im = Image.open(p).convert("RGBA"); bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
-                S.paste(Image.alpha_composite(bg, im).convert("RGB").resize((cell, cell)), (x + vi * cell, y))
-            elif vi == 0:
-                d.text((x + 10, y + cell // 2 - 8), "LỖI" if key else "GT lỗi", fill="red", font=font)
-        if r is not None:
-            txt = f"IoU {r['iou']:.2f}" if r.get("iou") is not None else ("chạy được" if r["ok"] else (r.get("error") or "")[:38])
-            d.text((x + 4, y + cell - 18), txt, fill="black" if r["ok"] else "red", font=font)
-S.save(f"{OUT}/compare_sheet.png")
+        d.text((x + 6, 6), name[:34], fill="black", font=font)
+        if key:
+            sel = [r for (t, g, _), r in rows.items() if (t, g) == key]
+            if sel:
+                ok = sum(r["ok"] for r in sel); iou = sum((r.get("iou") or 0) for r in sel) / len(sel)
+                d.text((x + 6, 24), f"chạy {ok}/{len(sel)}  IoU {iou:.2f}", fill="black", font=font)
+        d.line((x, 0, x, S.height), fill=(200, 200, 200))
+    for ri, t in enumerate(tasks):
+        y = head + ri * cell
+        d.line((0, y, S.width, y), fill=(220, 220, 220))
+        tag_h = "[H] " if _cat(t) in held_set else ""
+        d.text((6, y + cell // 2 - 8), (tag_h + t.replace("_seed0", ""))[:26], fill="blue" if tag_h else "black", font=font)
+        for ci, (name, base, key) in enumerate(cols):
+            x = lab + ci * 2 * cell
+            r = rows.get((*key, t)) if key else None
+            for vi, v in enumerate(views):
+                p = f"{base}/{t}/{v}"
+                if os.path.exists(p):
+                    im = Image.open(p).convert("RGBA"); bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
+                    S.paste(Image.alpha_composite(bg, im).convert("RGB").resize((cell, cell)), (x + vi * cell, y))
+                elif vi == 0:
+                    d.text((x + 10, y + cell // 2 - 8), "LỖI" if key else "GT lỗi", fill="red", font=font)
+            if r is not None:
+                txt = f"IoU {r['iou']:.2f}" if r.get("iou") is not None else ("chạy được" if r["ok"] else (r.get("error") or "")[:34])
+                d.text((x + 4, y + cell - 18), txt, fill="black" if r["ok"] else "red", font=font)
+    S.save(out_path)
+
+by_setting = {}
+for c in cfg["cols"]:
+    st = "image" if c["group"].startswith("image") else "text"
+    by_setting.setdefault(st, []).append(c)
+for st, sub_cols in by_setting.items():
+    draw_sheet(sub_cols, f"{OUT}/compare_sheet_{st}.png")
+    if len(by_setting) == 1:
+        draw_sheet(sub_cols, f"{OUT}/compare_sheet.png")
+
+import statistics as _stats
+def _agg(lst):
+    if not lst:
+        return None
+    def _mean(k, fail_zero):
+        vs = [(x.get(k) if x.get(k) is not None else (0.0 if fail_zero else None)) for x in lst]
+        vs = [v for v in vs if v is not None]
+        return round(float(sum(vs) / len(vs)), 3) if vs else None
+    ch = [x["chamfer"] for x in lst if x.get("chamfer") is not None]
+    return {
+        "n": len(lst),
+        "exec_rate": round(float(sum(x["ok"] for x in lst) / len(lst)), 3),
+        "iou_all": _mean("iou", True),
+        "dino_all": _mean("dino", True),
+        "iou_ok": _mean("iou", False),
+        "dino_ok": _mean("dino", False),
+        "chamfer_ok_median": round(float(_stats.median(ch)), 4) if ch else None,
+        "mean_out_tokens": int(sum(x["out_tokens"] for x in lst) / len(lst)),
+        "truncated_rate": round(float(sum(x["truncated"] for x in lst) / len(lst)), 3),
+    }
+
+bk = []
+for c in cfg["cols"]:
+    sel = [rows[(c["tag"], c["group"], t)] for t in tasks if (c["tag"], c["group"], t) in rows]
+    h_sel = [r for r in sel if _cat(r["task"]) in held_set]
+    s_sel = [r for r in sel if _cat(r["task"]) not in held_set]
+    bk.append({"label": c["label"], "tag": c["tag"], "group": c["group"],
+               "all": _agg(sel), "heldout": _agg(h_sel), "seen_cat": _agg(s_sel)})
+json.dump(bk, open(f"{OUT}/breakdown.json", "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+md_lines = ["# Breakdown All / Held-out / Seen Category", "",
+            "| Model | Split | n | exec | IoU(all) | DINO(all) | IoU(ok) | DINO(ok) | Chamfer(ok) | out_tok | trunc |",
+            "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+for item in bk:
+    for sp_k, sp_name in (("all", "All"), ("heldout", "Held-out"), ("seen_cat", "Seen-cat")):
+        v = item.get(sp_k)
+        if not v:
+            continue
+        md_lines.append(f"| {item['label']} | {sp_name} | {v['n']} | {v['exec_rate']} | {v['iou_all']} | {v['dino_all']} | "
+                        f"{v['iou_ok']} | {v['dino_ok']} | {v['chamfer_ok_median']} | {v['mean_out_tokens']} | {v['truncated_rate']} |")
+open(f"{OUT}/breakdown.md", "w", encoding="utf-8").write("\n".join(md_lines) + "\n")
+print("\n".join(md_lines), flush=True)
 for f in ("per_sample.jsonl", "summary.md", "summary.json"):
     if os.path.exists(f"{W}/results/{f}"):
         shutil.copy(f"{W}/results/{f}", f"{OUT}/{f}")
@@ -117,9 +182,14 @@ def main():
     p.add_argument("--cols", required=True, help="'Nhãn=tag:group,...' (group vd text_off, text_on, image_on)")
     p.add_argument("--tasks-from", required=True, help="tag lấy danh sách đề (các đề tag này đã làm)")
     p.add_argument("--slug", default="t2a-render-compare")
+    p.add_argument("--heldout-json", default="", help="split.json chứa heldout_categories để tách điểm Held-out vs Seen-cat")
     p.add_argument("--out", default="results/kaggle_render")
     p.add_argument("--timeout-min", type=float, default=90)
     a = p.parse_args()
+
+    heldout = []
+    if a.heldout_json and Path(a.heldout_json).exists():
+        heldout = sorted(json.loads(Path(a.heldout_json).read_text(encoding="utf-8")).get("heldout_categories", []))
 
     cols = []
     for item in a.cols.split(","):
@@ -142,7 +212,7 @@ def main():
             by_tag.setdefault(c["tag"], []).extend(keep)
         for tag, recs in by_tag.items():
             add(f"gen/{tag}.jsonl", "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in recs).encode())
-        add("cfg.json", json.dumps({"cols": cols, "tasks": tasks}, ensure_ascii=False).encode())
+        add("cfg.json", json.dumps({"cols": cols, "tasks": tasks, "heldout": heldout}, ensure_ascii=False).encode())
     payload = base64.b64encode(buf.getvalue()).decode()
 
     user = json.load(open(Path.home() / ".kaggle" / "kaggle.json"))["username"]
