@@ -21,19 +21,10 @@ node_modules/
 .env.*
 .claude/settings.local.json
 
-# logs
+# Runtime & logs
 *.log
 .colab_runtime.json
 .colab_job.json
-__pycache__/
+.colab_hold
 results/
-supervise.log
-inkling.log
-.kaggle_kernel/
-.kaggle_kernel_pilot/
-kaggle_pilot.log
-pilot.log
-smoke.log
-.kaggle_kernel_smoke/
-kaggle_smoke.log
-.kaggle_kernel_probe/
+.kaggle_kernel*/
