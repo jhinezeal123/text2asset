@@ -4,6 +4,8 @@
   python -I -X utf8 posttrain/sft/kaggle_job.py push  --stage score  --gen posttrain/out/bg_eval/gen_v2.jsonl [--wait]
   python -I -X utf8 posttrain/sft/kaggle_job.py status --stage build
   python -I -X utf8 posttrain/sft/kaggle_job.py fetch  --stage build  [--out posttrain/out/kaggle]
+  python -I -X utf8 posttrain/sft/kaggle_job.py push  --stage harness --wait   # smoke test harness/t2a_lib/vòng sửa
+  python -I -X utf8 posttrain/sft/kaggle_job.py push  --stage pilot --pilot-n 50 --wait  # pilot dữ liệu replay
 
 Code posttrain (env/ algo/ lib/ sft/ setup_blender.sh) được nén base64 vào script kernel; kernel riêng tư, bật Internet,
 KHÔNG bật GPU. Blender cài vào /tmp trên máy Kaggle. Không cài gì vào Python của Kaggle (tránh lỗi nhị phân pyarrow).
@@ -27,14 +29,15 @@ from pathlib import Path
 PT = Path(__file__).resolve().parent.parent           # posttrain/
 ROOT = PT.parent
 KBASE = PT / "out" / "_kaggle_kernels"                # thư mục kernel (đã gitignore qua out/)
-DIRS = ["env", "algo", "lib", "sft"]
+DIRS = ["env", "algo", "lib", "models", "sft", "agent", "tests", "search", "data"]
 FILES = ["setup_blender.sh"]
-SLUGS = {"build": "t2a-pt-bgeval-build", "variants": "t2a-pt-bgeval-variants", "score": "t2a-pt-bgeval-score"}
-NEEDS_BLENDER = {"build": True, "variants": False, "score": True}
+SLUGS = {"build": "t2a-pt-bgeval-build", "variants": "t2a-pt-bgeval-variants", "score": "t2a-pt-bgeval-score",
+         "harness": "t2a-pt-harness-smoke", "pilot": "t2a-pt-data-pilot", "bpy_corpus": "t2a-pt-bpy-corpus"}
+NEEDS_BLENDER = {"build": True, "variants": False, "score": True, "harness": True, "pilot": True, "bpy_corpus": True}
 # giai đoạn nào đọc output của giai đoạn nào (kernel_sources)
 SOURCES = {"variants": ["build"], "score": ["variants", "build"]}
 # file nhỏ cần tải về máy (mạng tới Kaggle chập chờn → không tải cả target)
-FETCH_PATTERN = r"(gen_bundle\.tar\.gz|build_meta\.json|probe_alpha\.json|sheet_bg\.png|summary\.(md|json)|per_sample\.jsonl|metric_report\.json|sheet_.*\.png)$"
+FETCH_PATTERN = r"(trajectories\.jsonl|best\.jsonl|gen_bundle\.tar\.gz|build_meta\.json|probe_alpha\.json|sheet_bg\.png|bg_preview\.png|summary\.(md|json)|per_sample\.jsonl|metric_report\.json|sheet_.*\.png|gallery_.*\.png|dataset_sample\.jsonl|programs\.jsonl)$"
 
 BOOT = r'''
 import base64, glob, io, os, subprocess, sys, tarfile, time
@@ -110,6 +113,37 @@ sh(f"rm -rf {root}/targets {root}/variants {OUT}/score_{TAG}/_work")
 print("STAGE_RC", rc, f"{time.time()-t0:.0f}s", flush=True)
 '''
 
+STAGE_HARNESS = r'''
+rc |= sh(f"{sys.executable} -u tests/smoke_pool.py --blender {BL} --workers 3")
+rc |= sh(f"{sys.executable} -u tests/smoke_agent.py --blender {BL} --out {OUT}/harness --workers {NCPU}")
+sh(f"rm -rf {OUT}/harness/_work {OUT}/harness/targets {OUT}/harness/targets_maps {OUT}/harness/agent/render out")
+print("STAGE_RC", rc, f"{time.time()-t0:.0f}s", flush=True)
+'''
+
+# pilot dữ liệu replay (data/replay.py): render tạm ở /tmp; dữ liệu đầy đủ gói vào pilot_data.tar (tải bằng --all-files)
+STAGE_PILOT = r'''
+rc |= sh(f"{sys.executable} -u data/replay.py --blender {BL} --out {OUT}/pilot --work /tmp/pilot_work "
+         f"--workers {NCPU} --n-per-cat {PILOT_N}")
+names = [n for n in ("dataset.jsonl", "images", "system.txt", "programs.jsonl") if os.path.exists(f"{OUT}/pilot/{n}")]
+sh(f"cd {OUT}/pilot && tar cf {OUT}/pilot_data.tar {' '.join(names)} && rm -rf images dataset.jsonl")
+print("PILOT_TAR", os.path.getsize(f"{OUT}/pilot_data.tar") // 1024 if os.path.exists(f"{OUT}/pilot_data.tar") else -1,
+      "KB", flush=True)
+print("STAGE_RC", rc, f"{time.time()-t0:.0f}s", flush=True)
+'''
+
+# corpus bpy đa nguồn ngoài HF + 3DCodeData RGBA sạch + creatures (data/build_bpy_corpus.py)
+STAGE_BPY_CORPUS = r'''
+sh("which 7z >/dev/null 2>&1 || (apt-get update -qq && apt-get install -qq -y p7zip-full >/dev/null 2>&1) || true")
+rc |= sh(f"{sys.executable} -u data/build_bpy_corpus.py --blender {BL} --out {OUT}/bpy_corpus --work /tmp/bpy_work "
+         f"--workers {NCPU}")
+names = [n for n in ("dataset.jsonl", "images") if os.path.exists(f"{OUT}/bpy_corpus/{n}")]
+if names:
+    sh(f"cd {OUT}/bpy_corpus && tar cf {OUT}/bpy_corpus_data.tar {' '.join(names)} && rm -rf images dataset.jsonl")
+print("BPY_CORPUS_TAR", os.path.getsize(f"{OUT}/bpy_corpus_data.tar") // 1024 if os.path.exists(f"{OUT}/bpy_corpus_data.tar") else -1,
+      "KB", flush=True)
+print("STAGE_RC", rc, f"{time.time()-t0:.0f}s", flush=True)
+'''
+
 
 def run(cmd):
     env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
@@ -148,6 +182,12 @@ def cmd_push(a):
     srcs = [f"{user}/{SLUGS[s]}" for s in (a.sources.split(",") if a.sources else SOURCES.get(a.stage, []))]
     if a.stage == "build":
         body = f"N = {a.n}\nPER_CAT = {a.per_cat}\nSAMPLES = {a.samples}\n" + STAGE_BUILD
+    elif a.stage == "harness":
+        body = STAGE_HARNESS
+    elif a.stage == "pilot":
+        body = f"PILOT_N = {a.pilot_n}\n" + STAGE_PILOT
+    elif a.stage == "bpy_corpus":
+        body = STAGE_BPY_CORPUS
     elif a.stage == "variants":
         body = f"N = {a.n}\nPER_CAT = {a.per_cat}\n" + STAGE_VARIANTS
     else:
@@ -220,7 +260,7 @@ def cmd_fetch(a):
     logs = run(["kaggle", "kernels", "logs", f"{kaggle_user()}/{SLUGS[a.stage]}"])
     (out / "kernel_log.txt").write_text(logs.stdout, encoding="utf-8")
     tail = [ln for ln in logs.stdout.splitlines() if any(k in ln for k in ("STAGE_RC", "BUILD_DONE", "BUNDLE", "PROBE",
-                                                                             "SCORE_DONE", "Error", "WARN"))]
+                                                                             "SCORE_DONE", "PILOT", "BPY_CORPUS", "Error", "WARN"))]
     print("\n".join(tail[-15:]))
     for sm in list(out.rglob("summary.md")) + list(out.rglob("build_meta.json")) + list(out.rglob("probe_alpha.json")):
         print(f"--- {sm.relative_to(out)}\n{sm.read_text(encoding='utf-8')[:3000]}")
@@ -235,6 +275,7 @@ def main():
     p.add_argument("--all-files", action="store_true", help="fetch: tải toàn bộ output (mặc định chỉ file nhỏ)")
     p.add_argument("--n", type=int, default=60)
     p.add_argument("--per-cat", type=int, default=3)
+    p.add_argument("--pilot-n", type=int, default=50, help="pilot: số chương trình mỗi loại vật")
     p.add_argument("--samples", type=int, default=16)
     p.add_argument("--gen", default="")
     p.add_argument("--tag", default="")

@@ -5,7 +5,8 @@
   # từ mesh (.glb/.obj/...), mesh chỉ dùng làm đáp án khi chấm — không bao giờ là công cụ lúc suy luận
   python env/targets.py --blender B --from-mesh meshes/ --out data/targets [--license-json lic.json]
 
-Kết quả: <out>/<id>/{view_*.png, color_*.png, points.npy, result.json} và <out>/tasks.jsonl:
+Kết quả: <out>/<id>/{view_*.png, color_*.png, normal_*.png, depth_*.png, points.npy, result.json} và <out>/tasks.jsonl
+(normal/depth: bản đồ cho thành phần nrm của reward và phản hồi theo bộ phận — target cũ thiếu thì dựng lại):
   {"id", "target_dir", "images": [color_045..315 hoặc view_*], "source": "code|mesh", "meta": {...}}
 """
 from __future__ import annotations
@@ -28,7 +29,7 @@ def build(pool: BlenderPool, items: list[dict], out: str, res: int, samples: int
     jobs = []
     for it in items:
         j = {"key": it["id"], "out_dir": os.path.join(out, it["id"]), "render": True, "shading": "both",
-             "res": res, "samples": samples, "points": points, "timeout": it.get("timeout", 120)}
+             "res": res, "samples": samples, "points": points, "timeout": it.get("timeout", 120), "maps": True}
         if "code" in it:
             j.update(kind="code", code=it["code"], sandbox=False)
         else:

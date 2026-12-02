@@ -1,6 +1,6 @@
-"""Sinh tài liệu API rút gọn của creature_lib (để chèn vào system prompt) — đọc bằng ast, không cần bpy.
+"""Sinh tài liệu API rút gọn của creature_lib / t2a_lib (để chèn vào system prompt) — đọc bằng ast, không cần bpy.
 
-python lib/api_doc.py  → in ra văn bản
+python lib/api_doc.py [--t2a]  → in ra văn bản
 """
 import ast
 import os
@@ -42,5 +42,35 @@ def api_doc(path: str = os.path.join(HERE, "creature_lib.py")) -> str:
     return "\n".join(lines) + "\n"
 
 
+def t2a_doc(path: str = os.path.join(HERE, "t2a_lib.py")) -> str:
+    """Tài liệu rút gọn của t2a_lib: quy ước (docstring module), chữ ký + dòng mô tả mỗi hàm, Part, tên màu, ví dụ."""
+    tree = ast.parse(open(path, encoding="utf-8").read())
+    doc = ast.get_docstring(tree) or ""
+    head, _, example = doc.partition("Example:")
+    public, colors = [], []
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+            if node.targets[0].id == "__all__":
+                public = ast.literal_eval(node.value)
+            elif node.targets[0].id == "COLORS":
+                colors = list(ast.literal_eval(node.value))
+    lines = ["# t2a_lib (from t2a_lib import *)"] + ["# " + l for l in head.strip().splitlines()]
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in public:
+            lines.append(f"{_sig(node)}  # {_doc(node)}")
+        elif isinstance(node, ast.ClassDef) and node.name == "Part":
+            lines.append(f"class Part  # {_doc(node)}")
+            for m in node.body:
+                if isinstance(m, ast.FunctionDef) and not m.name.startswith("_"):
+                    is_prop = any(isinstance(d, ast.Name) and d.id == "property" for d in m.decorator_list)
+                    lines.append(f"  p.{m.name if is_prop else _sig(m, True)}  # {_doc(m)}")
+    lines.append("# COLORS: " + ", ".join(colors))
+    lines.append("# Example:")
+    ex = [l.rstrip() for l in example.splitlines() if l.strip()]
+    lines += ["  " + (l[4:] if l.startswith("    ") else l.strip()) for l in ex]
+    return "\n".join(lines) + "\n"
+
+
 if __name__ == "__main__":
-    print(api_doc())
+    import sys
+    print(t2a_doc() if "--t2a" in sys.argv else api_doc())

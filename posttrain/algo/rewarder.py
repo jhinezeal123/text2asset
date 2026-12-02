@@ -12,22 +12,27 @@ from env.reward import STD_AZ, RewardConfig, Scorer  # noqa: E402
 
 class Rewarder:
     def __init__(self, pool: BlenderPool, cfg: RewardConfig, work_dir: str, device: str = "cpu", res: int = 256,
-                 samples: int = 8, timeout: int = 90, shading: str = "both", cache_size: int = 20000):
+                 samples: int = 8, timeout: int = 90, shading: str = "both", cache_size: int = 20000,
+                 maps: bool = True):
         self.pool, self.scorer = pool, Scorer(cfg, device)
         self.cfg, self.work_dir = cfg, work_dir
         self.res, self.samples, self.timeout, self.shading = res, samples, timeout, shading
         self.cache: dict[str, dict] = {}
         self.cache_size = cache_size
+        self.maps = maps  # render normal/depth map (thành phần nrm của reward; target cũng phải có, xem env/maps.py)
         os.makedirs(work_dir, exist_ok=True)
 
-    def score(self, items: list[tuple[dict, str]], tag: str = "b", keep: set[int] | None = None) -> list[dict]:
+    def score(self, items: list[tuple[dict, str]], tag: str = "b", keep: set[int] | None = None,
+              job_extra: dict | None = None) -> list[dict]:
         """items: [(task, code)]. Trả về list dict (total, iou, …, ok, error, tris, out_dir nếu giữ lại).
-        keep: chỉ số các mẫu giữ lại thư mục render (để làm lưới ảnh); còn lại xoá sau khi chấm."""
+        keep: chỉ số các mẫu giữ lại thư mục render (để làm lưới ảnh); còn lại xoá sau khi chấm.
+        job_extra: tham số thêm cho job harness (vd {"part_ids": True} cho vòng sửa theo bộ phận)."""
         keep = keep or set()
+        job_extra = job_extra or {}
         out: list[dict | None] = [None] * len(items)
         jobs, owners = [], {}
         for i, (task, code) in enumerate(items):
-            ck = code_key(code, t=task["target_dir"], r=self.res)
+            ck = code_key(code, t=task["target_dir"], r=self.res, m=self.maps, **job_extra)
             if ck in self.cache and i not in keep:
                 out[i] = dict(self.cache[ck], cached=True)
                 continue
@@ -38,8 +43,8 @@ class Rewarder:
             owners.setdefault(key, []).append((i, ck))
             if len(owners[key]) == 1:
                 jobs.append({"key": key, "code": code, "render": True, "shading": self.shading, "res": self.res,
-                             "samples": self.samples, "timeout": self.timeout,
-                             "out_dir": os.path.join(self.work_dir, key)})
+                             "samples": self.samples, "timeout": self.timeout, "maps": self.maps,
+                             "out_dir": os.path.join(self.work_dir, key), **job_extra})
         res = self.pool.run(jobs, label=f"reward:{tag}") if jobs else {}
         for key, lst in owners.items():
             r = res.get(key, {"ok": False, "error": "NO_RESULT"})
@@ -49,7 +54,8 @@ class Rewarder:
             except Exception as e:  # ảnh thiếu/hỏng → coi như thất bại render
                 s = {"total": self.cfg.fail, "error": f"SCORE_ERROR {type(e).__name__}: {e}"}
             d = {**s, "ok": bool(r.get("ok")), "error": r.get("error") or s.get("error"), "tris": r.get("tris"),
-                 "n_islands": r.get("n_islands"), "traceback": (r.get("traceback") or "")[-800:]}
+                 "n_islands": r.get("n_islands"), "traceback": (r.get("traceback") or "")[-800:],
+                 "error_part": r.get("error_part")}
             for i, ck in lst:
                 out[i] = dict(d)
                 if len(self.cache) < self.cache_size:

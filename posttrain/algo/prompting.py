@@ -53,6 +53,9 @@ def configure_vision_processor(processor, img_tokens: int = 280):
     ip = getattr(processor, "image_processor", None)
     if ip is None:
         return
+    if hasattr(ip, "max_num_patches") and not hasattr(ip, "min_pixels"):
+        ip.max_num_patches = max(int(img_tokens) * 4, 784)
+        return
     if hasattr(ip, "max_soft_tokens"):
         ip.max_soft_tokens = img_tokens
         return

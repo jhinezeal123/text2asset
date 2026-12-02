@@ -11,8 +11,8 @@ Loss: --loss cispo|gspo|dapo|drgrpo|grpo; advantage nhóm --adv drgrpo|grpo|rloo
 Chọn task: hard-example mining — ưu tiên task có phương sai reward cao (đang học được), giảm task đã giải/vô vọng.
 
 Ví dụ (A100 80GB):
-  python train_rl.py --model Qwen/Qwen3.5-9B --sft-adapter /ckpt/sft_v2 --tasks data/targets/tasks.jsonl \
-      --blender /opt/blender/blender --out runs/rl1 --backend vllm --with-lib --phases rl:400 --group 8 --prompts 4
+  python train_rl.py --model tencent/Youtu-VL-4B-Instruct --sft-adapter /ckpt/sft_replay --tasks data/targets/tasks.jsonl \
+      --blender /opt/blender/blender --out runs/rl1 --backend hf --with-lib --phases rl:400 --group 8 --prompts 4
 """
 from __future__ import annotations
 
@@ -39,6 +39,14 @@ from algo.prompting import (clean_code, configure_vision_processor, load_images,
 from algo.rewarder import Rewarder  # noqa: E402
 from env.pool import BlenderPool  # noqa: E402
 from env.reward import RewardConfig  # noqa: E402
+from algo.code_style import summarize_styles  # noqa: E402
+from models.youtu_vl import (  # noqa: E402
+    DEFAULT_MODEL,
+    is_youtu_vl,
+    load_vlm,
+    lora_target_regex as _shared_lora_target_regex,
+    prepare_processor_inputs,
+)
 
 
 def log(*a):
@@ -103,24 +111,23 @@ def parse_phases(spec):
 
 # ------------------------------------------------------------------------------------------------ model
 def lora_target_regex(model):
-    """Mọi nn.Linear của phần ngôn ngữ (bỏ vision tower/merger/lm_head) — vLLM chỉ hỗ trợ LoRA phần LM."""
-    names = set()
-    for n, m in model.named_modules():
-        if isinstance(m, torch.nn.Linear) and not re.search(r"visual|vision|merger|lm_head|embed|mtp", n):
-            names.add(n.split(".")[-1])
-    return r"^(?!.*(visual|vision|merger|lm_head|mtp)).*\.(" + "|".join(sorted(names)) + r")$"
+    """Mọi nn.Linear của phần ngôn ngữ (bỏ siglip2/vision tower/merger/lm_head)."""
+    return _shared_lora_target_regex(model, include_projector=False)
 
 
 def load_policy(a):
     from peft import LoraConfig, PeftModel, get_peft_model
-    from transformers import AutoModelForImageTextToText, AutoProcessor
 
-    processor = AutoProcessor.from_pretrained(a.model)
-    configure_vision_processor(processor, a.img_tokens)
-    model = AutoModelForImageTextToText.from_pretrained(a.model, dtype=a.dtype, attn_implementation=a.attn)
-    if a.sft_adapter:
-        log("merge adapter SFT:", a.sft_adapter)
-        model = PeftModel.from_pretrained(model, a.sft_adapter).merge_and_unload()
+    model, processor = load_vlm(
+        a.model,
+        dtype=a.dtype,
+        attn_implementation=a.attn,
+        adapter_path=a.sft_adapter,
+        merge_adapter=bool(a.sft_adapter),
+        patch_for_train=True,
+        omit_logits_when_labels=False,
+        img_tokens=a.img_tokens,
+    )
     model.to(a.device)
     merged_dir = None
     if a.backend == "vllm":
@@ -146,20 +153,21 @@ class Teacher:
     """Teacher chỉ forward để lấy logprob của completion do student sinh (cùng tokenizer bắt buộc)."""
 
     def __init__(self, a, student_tok):
-        from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig
-        self.processor = AutoProcessor.from_pretrained(a.teacher)
-        configure_vision_processor(self.processor, a.img_tokens)
+        self.model, self.processor = load_vlm(
+            a.teacher,
+            dtype=a.dtype,
+            attn_implementation=a.attn,
+            device_map={"": a.device} if a.teacher_4bit else None,
+            quant_4bit=a.teacher_4bit,
+            patch_for_train=True,
+            omit_logits_when_labels=False,
+            img_tokens=a.img_tokens,
+        )
+        self.model.eval()
         tt = self.processor.tokenizer
         probe = "import bpy\nfor i in range(3):\n    bpy.ops.mesh.primitive_cube_add(size=0.5)  # ✓ 日本\n"
         if tt(probe)["input_ids"] != student_tok(probe)["input_ids"] or len(tt) != len(student_tok):
             raise SystemExit("teacher và student khác tokenizer → OPD theo token không hợp lệ")
-        kw = {"dtype": a.dtype, "attn_implementation": a.attn}
-        if a.teacher_4bit:
-            kw["quantization_config"] = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
-                                                           bnb_4bit_compute_dtype=a.dtype,
-                                                           bnb_4bit_use_double_quant=True)
-            kw["device_map"] = {"": a.device}
-        self.model = AutoModelForImageTextToText.from_pretrained(a.teacher, **kw).eval()
         if not a.teacher_4bit:
             self.model.to(a.device)
         self.sys_extra = a.teacher_hint
@@ -175,7 +183,7 @@ class Teacher:
 def seq_logprobs(model, processor, prompt_text, imgs, comp_ids, comp_mask, a, grad=True):
     """logp [B,T] của completion (B mẫu cùng prompt). Chỉ tính logits cho phần completion (logits_to_keep)."""
     B, T = comp_ids.shape
-    enc = processor(text=[prompt_text] * B, images=[imgs] * B if imgs else None, return_tensors="pt")
+    enc = prepare_processor_inputs(processor, [prompt_text] * B, [imgs] * B if imgs else None, return_tensors="pt")
     enc = {k: v.to(a.device) for k, v in enc.items()}
     P = enc["input_ids"].shape[1]
     ids = torch.cat([enc["input_ids"], comp_ids], 1)
@@ -199,9 +207,24 @@ class HFGen:
     @torch.no_grad()
     def generate(self, prompt_text, imgs, n, temperature, step):
         a, tok = self.a, self.processor.tokenizer
-        enc = self.processor(text=[prompt_text], images=[imgs] if imgs else None, return_tensors="pt").to(a.device)
+        if n > 1 and is_youtu_vl(self.model):
+            enc = prepare_processor_inputs(
+                self.processor,
+                [prompt_text] * n,
+                [imgs] * n if imgs else None,
+                return_tensors="pt",
+            ).to(a.device)
+            num_ret = 1
+        else:
+            enc = prepare_processor_inputs(
+                self.processor,
+                [prompt_text],
+                [imgs] if imgs else None,
+                return_tensors="pt",
+            ).to(a.device)
+            num_ret = n
         self.model.eval()
-        kw = dict(max_new_tokens=a.max_new_tokens, do_sample=temperature > 0, num_return_sequences=n,
+        kw = dict(max_new_tokens=a.max_new_tokens, do_sample=temperature > 0, num_return_sequences=num_ret,
                   pad_token_id=tok.pad_token_id or tok.eos_token_id, use_cache=True)
         if temperature > 0:
             kw.update(temperature=temperature, top_p=a.top_p)
@@ -277,7 +300,7 @@ def pad(seqs, pad_id, device, dtype=torch.long, value=None):
 # ------------------------------------------------------------------------------------------------ main loop
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="Qwen/Qwen3.5-9B")
+    ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--sft-adapter", default="")
     ap.add_argument("--system-prompt", required=True, help="file image_to_3d_system_prompt.txt (cùng bản dùng lúc SFT)")
     ap.add_argument("--tasks", nargs="+", required=True)
@@ -384,6 +407,14 @@ def main():
         r = [s["total"] for s in sc]
         m = {"step": step, "eval_reward": float(np.mean(r)), "eval_exec": float(np.mean([s["ok"] for s in sc])),
              "eval_iou": float(np.mean([s.get("iou", 0) or 0 for s in sc]))}
+        # lưới an toàn chống thiên vị thư viện: điểm tách theo nhóm task (with_lib) + kiểu code model viết
+        for flag, tag in ((False, "plain"), (True, "lib")):
+            idx = [i for i, (t, _) in enumerate(items) if bool(t.get("with_lib")) == flag]
+            if idx:
+                m[f"eval_reward_{tag}"] = float(np.mean([r[i] for i in idx]))
+                m[f"eval_exec_{tag}"] = float(np.mean([sc[i]["ok"] for i in idx]))
+                st = summarize_styles([items[i][1] for i in idx])
+                m[f"eval_{tag}_lib_rate"], m[f"eval_{tag}_plain_rate"] = st["lib_rate"], st["plain_rate"]
         log("EVAL", m)
         metrics_f.write(json.dumps(m) + "\n"), metrics_f.flush()
 

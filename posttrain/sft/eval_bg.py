@@ -26,6 +26,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 from algo.prompting import (clean_code, configure_vision_processor, load_images, make_msgs,  # noqa: E402
                             render_template, system_prompt)
+from algo.code_style import style_stats  # noqa: E402
+from models.youtu_vl import DEFAULT_MODEL, is_youtu_vl, load_vlm, prepare_processor_inputs  # noqa: E402
 
 SYS_PROMPT = os.path.join(HERE, "prompts", "image_to_3d_system_prompt.txt")
 
@@ -48,21 +50,21 @@ def load_tasks(root, path=None):
 
 # ------------------------------------------------------------------------------------------------ gen (GPU)
 def merge_adapter(a):
-    """base + adapter SFT → thư mục model đã merge (vLLM không nạp được LoRA trên merger của vision)."""
+    """base + adapter SFT → thư mục model đã merge."""
     if os.path.exists(os.path.join(a.merged, "config.json")):  # kiểm tra TRƯỚC import: venv vLLM không có peft
         log("dùng model đã merge:", a.merged)
         return a.merged
-    import torch
-    from peft import PeftModel
-    from transformers import AutoModelForImageTextToText, AutoProcessor
-    dt = {"bf16": torch.bfloat16, "fp16": torch.float16}[a.dtype]
     log(f"merge {a.adapter} vào {a.model} ({a.dtype}) → {a.merged}")
-    model = AutoModelForImageTextToText.from_pretrained(a.model, dtype=dt, device_map="cpu")
-    if a.adapter:
-        model = PeftModel.from_pretrained(model, a.adapter).merge_and_unload()
+    model, proc = load_vlm(
+        a.model,
+        dtype=a.dtype,
+        device_map="cpu",
+        adapter_path=a.adapter or "",
+        merge_adapter=bool(a.adapter),
+        patch_for_train=False,
+        img_tokens=280,
+    )
     model.save_pretrained(a.merged, safe_serialization=True)
-    proc = AutoProcessor.from_pretrained(a.model)
-    configure_vision_processor(proc, 280)  # lưu cấu hình ảnh giống SFT để vLLM tiền xử lý y hệt
     proc.save_pretrained(a.merged)
     del model
     return a.merged
@@ -102,17 +104,20 @@ def gen_vllm(a, tasks, sys_text):
 
 def gen_hf(a, tasks, sys_text):
     import torch
-    from peft import PeftModel
-    from transformers import AutoModelForImageTextToText, AutoProcessor
 
-    dt = {"bf16": torch.bfloat16, "fp16": torch.float16}[a.dtype]
-    proc = AutoProcessor.from_pretrained(a.model)
+    merged = getattr(a, "model_for_hf", None)  # đã merge sẵn (từ bước vLLM) → nạp thẳng, khỏi merge lại
+    model, proc = load_vlm(
+        merged or a.model,
+        dtype=a.dtype,
+        device_map="auto",
+        adapter_path="" if merged else (a.adapter or ""),
+        merge_adapter=(not merged and bool(a.adapter)),
+        patch_for_train=True,
+        omit_logits_when_labels=False,
+        img_tokens=280,
+    )
     configure_vision_processor(proc, 280)
     proc.tokenizer.padding_side = "left"
-    merged = getattr(a, "model_for_hf", None)  # đã merge sẵn (từ bước vLLM) → nạp thẳng, khỏi merge lại
-    model = AutoModelForImageTextToText.from_pretrained(merged or a.model, dtype=dt, device_map="auto")
-    if a.adapter and not merged:
-        model = PeftModel.from_pretrained(model, a.adapter).merge_and_unload()
     model.eval()
     prompts = build_prompts(tasks, proc, sys_text)
     tok = proc.tokenizer
@@ -120,8 +125,8 @@ def gen_hf(a, tasks, sys_text):
     res = []
     for i in range(0, len(prompts), a.batch):
         chunk = prompts[i:i + a.batch]
-        enc = proc(text=[p for p, _ in chunk], images=[im for _, im in chunk], padding=True,
-                   return_tensors="pt").to(model.device)
+        enc = prepare_processor_inputs(proc, [p for p, _ in chunk], [im for _, im in chunk], padding=True,
+                                       return_tensors="pt").to(model.device)
         P = enc["input_ids"].shape[1]
         with torch.no_grad():
             out = model.generate(**enc, max_new_tokens=a.max_new_tokens, do_sample=False,
@@ -151,7 +156,10 @@ def cmd_gen(a):
         log("MERGE_DONE", a.merged)
         return
     log(f"{len(tasks)} task, backend={a.backend}, adapter={a.adapter or 'none'}")
-    if a.backend == "vllm":
+    if a.backend == "vllm" and is_youtu_vl(a.model) and not a.no_fallback:
+        log("vLLM chưa hỗ trợ YoutuVLForConditionalGeneration -> dùng HF generate (batched SDPA)")
+        outs = gen_hf(a, tasks, sys_text)
+    elif a.backend == "vllm":
         try:
             outs = gen_vllm(a, tasks, sys_text)
         except Exception as e:  # vLLM chưa hỗ trợ / lỗi cài đặt → vẫn có kết quả bằng HF (chậm hơn)
@@ -214,7 +222,10 @@ def summarize(rows, ref_bg="black"):
              "nc_ok": _mean([r.get("nc") for r in ok]), "sem_cos_ok": _mean([r.get("sem_cos") for r in ok]),
              "chamfer_ok": _mean([r.get("chamfer") for r in ok]),
              "cd_sim_ok": _mean([r.get("cd_sim") for r in ok]),
-             "out_tokens": _mean([r["out_tokens"] for r in rs])}
+             "out_tokens": _mean([r["out_tokens"] for r in rs]),
+             # lưới an toàn chống thiên vị thư viện (algo/code_style.py): bộ eval này là bpy thuần
+             "lib_rate": _mean([1.0 if r.get("uses_lib") else 0.0 for r in rs]),
+             "plain_rate": _mean([1.0 if r.get("uses_plain") else 0.0 for r in rs])}
         if k != ref_bg:  # so cặp với nền đen (cùng object)
             pairs = [(by[(b, ref_bg)], by[(b, k)]) for b in bases if (b, ref_bg) in by and (b, k) in by]
             v = lambda r, key: (r.get(key) or 0.0) if r["ok_score"] else 0.0  # noqa: E731 — thất bại = 0
@@ -246,6 +257,10 @@ def to_markdown(summ, title):
     for k, d in summ.items():
         lines.append(f"| {k} | {f(d.get('iou_ok'))} | {f(d.get('f2_ok'))} | {f(d.get('f5_ok'))} | {f(d.get('nc_ok'))} | "
                      f"{f(d.get('sem_cos_ok'))} | {f(d.get('chamfer_ok'))} |")
+    lines += ["", "Kiểu code (lưới an toàn chống thiên vị t2a_lib; bộ eval này là bpy thuần):", "",
+              "| nền | dùng t2a_lib | tự dựng bằng bpy thuần |", "|---|---|---|"]
+    for k, d in summ.items():
+        lines.append(f"| {k} | {f(d.get('lib_rate'))} | {f(d.get('plain_rate'))} |")
     return "\n".join(lines) + "\n"
 
 
@@ -363,6 +378,7 @@ def cmd_score(a):
         t = tasks[g["id"]]
         rows.append({**{k: g[k] for k in ("id", "base_id", "bg", "out_tokens", "finish_reason")},
                      "category": t.get("category"), "images_rel": t["images_rel"],
+                     **{k: v for k, v in style_stats(g.get("code")).items() if k in ("uses_lib", "uses_plain", "style")},
                      "ok_score": bool(s.get("ok")) and s.get("total", -1) > cfg.fail,
                      **{k: s.get(k) for k in ("total", "iou", "iou_min", "sem", "sem_cos", "edge", "cd_sim", "chamfer",
                                               "f_2", "f_5", "prec_5", "rec_5", "nc", "tris", "error", "out_dir")}})
@@ -395,7 +411,7 @@ def main():
     g = sub.add_parser("gen")
     g.add_argument("--root", required=True, help="thư mục đầu ra của build_eval bgrobust")
     g.add_argument("--tasks", default="")
-    g.add_argument("--model", default="Qwen/Qwen3.5-9B")
+    g.add_argument("--model", default=DEFAULT_MODEL)
     g.add_argument("--adapter", default="", help="thư mục adapter SFT (hoặc repo HF)")
     g.add_argument("--merged", default="", help="nơi lưu model đã merge (mặc định <out dir>/_merged)")
     g.add_argument("--system-prompt", default=SYS_PROMPT)

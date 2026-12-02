@@ -14,6 +14,10 @@ Thành phần (bài học từ RLRF / cadrille / CAD-Coder / Visual-ERM):
            recall = tỉ lệ điểm mục tiêu được phủ trong τ. τ tính theo cạnh hộp (=2): 2% → 0.04, 5% → 0.10.
            Bền với mảnh văng xa hơn Chamfer, và IoU bóng đổ mức thấp–trung bình không phản ánh hình 3D.
   nc     : normal consistency — |cos| pháp tuyến giữa mỗi điểm và điểm gần nhất bên kia (pháp tuyến chưa định hướng)
+  nrm    : điểm pháp tuyến từ normal_AAA.png (env/maps.py, ý tưởng image-to-sculpt): Σ_giao max(0, 1 − góc/45°) / |hợp|
+           → thấy được mặt nghiêng sai, khối hộp thay cho khối tròn, bộ phận lún/nhô bên trong bóng đổ — chỗ IoU mù.
+           Chỉ tính khi CẢ target và ứng viên có bản đồ (job maps=True); kèm số đo phụ (không vào tổng): outline (px),
+           normal_med, normal_p15, rough_ratio, depth_err
   phạt   : vượt ngân sách tris (log2), vỡ thành nhiều đảo (1 − main_island_frac)
 Bất biến xoay 90°/lật (tùy chọn, cho mục tiêu từ mesh không có hướng chuẩn): 4 góc chuẩn cách nhau 90° nên
 xoay quanh Z = hoán vị vòng ảnh; lật gương = đảo thứ tự góc + lật ngang ảnh. Chọn phép biến đổi theo IoU rồi
@@ -39,6 +43,7 @@ class RewardConfig:
     w_edge: float = 0.10
     w_fs: float = 0.30              # F-score tại fs_taus[fs_main]
     w_cd: float = 0.10
+    w_nrm: float = 0.15             # chỉ có mặt khi target + ứng viên có normal/depth map
     fail: float = -1.0
     # Hiệu chỉnh trên eval nền (sft_v2_final, 199 mẫu chạy được): cosine DINO trung vị 0.42, P10 0.21 → sàn 0.5 cũ
     # cắt gần hết về 0. Chamfer trung vị 0.19 → τ 0.05 cũ cho cd_sim ≈ 0 với mọi mẫu.
@@ -54,6 +59,7 @@ class RewardConfig:
     sem_model: str = "facebook/dinov2-base"
     use_sem: bool = True
     edge_tol: int = 1
+    use_maps: bool = True
 
 
 def _load_rgba(path, size=None):
@@ -200,6 +206,14 @@ class Target:
         pn = os.path.join(d, "normals.npy")
         self.normals = np.load(pn) if os.path.exists(pn) else None
         self.emb = None
+        self._maps = None
+
+    def maps(self):
+        """Bản đồ normal/depth của 4 góc (None nếu target dựng khi chưa có job maps)."""
+        if self._maps is None:
+            from env.maps import has_maps, load_view
+            self._maps = [load_view(self.dir, a) for a in STD_AZ] if has_maps(self.dir) else []
+        return self._maps or None
 
 
 class Scorer:
@@ -287,6 +301,21 @@ class Scorer:
             fs = sm[f"f_{round(cfg.fs_taus[cfg.fs_main] * 50)}"]
             out.update(sm, cd_sim=cd_sim)
 
+        # bản đồ pháp tuyến / độ sâu
+        nrm = None
+        tmaps = tg.maps() if cfg.use_maps else None
+        if tmaps and all(os.path.exists(os.path.join(cand_dir, f"normal_{a:03d}.png")) for a in STD_AZ):
+            from env.maps import compare, load_view, summarize
+            per = []
+            for i, j in enumerate(idx):
+                C = load_view(cand_dir, STD_AZ[j], hw=hw, mirror=mir)
+                if C is not None and tmaps[i] is not None:
+                    per.append(compare(tmaps[i], C)[0])
+            if per:
+                sm = summarize(per)
+                nrm = sm.get("nrm")
+                out.update({f"map_{k}": v for k, v in sm.items() if k != "iou"}, nrm=nrm)
+
         # phạt
         tris = int(res.get("tris") or 0)
         pen_tris = cfg.tri_pen * max(0.0, math.log2(max(tris, 1) / cfg.tri_budget))
@@ -301,6 +330,8 @@ class Scorer:
             parts.append((cfg.w_cd, cd_sim))
         if fs is not None:
             parts.append((cfg.w_fs, fs))
+        if nrm is not None:
+            parts.append((cfg.w_nrm, nrm))
         wsum = sum(w for w, _ in parts)
         base = sum(w * v for w, v in parts) / max(wsum, 1e-9)
         out["base"] = base
