@@ -137,7 +137,7 @@ def render(prims, out_dir, names, color=(180, 120, 90)):
     np.save(os.path.join(out_dir, "points_part.npy"), np.concatenate(part))
     res = {"ok": True, "tris": 1000, "extent": ext, "bbox_size": [float(x) for x in hi - lo],
            "part_names": names, "part_ids": {"palette": [list(c) for c in PAL[:len(prims)]]},
-           "parts": {n: {"tris": 100, "bbox": None} for n in names}, "main_island_frac": 1.0}
+           "parts": {n: {"tris": 100, "bbox": None} for n in names}, "floating_parts": 0}
     json.dump(res, open(os.path.join(out_dir, "result.json"), "w"))
     return res
 
@@ -230,12 +230,10 @@ def test_reward_nrm(tmp_path):
     assert "nrm" not in c
 
 
-def test_harness_cam_basis_matches():
-    sys.path.insert(0, os.path.join(PT, "tests"))
-    from test_agent import _harness
-    h = _harness()
+def test_raster_cam_basis_matches():
+    from env import raster
     for az, el in ((45, 25), (135, 25), (300, -10), (10, 60)):
-        for x, y in zip(h.cam_basis(az, el), M.cam_basis(az, el)):
+        for x, y in zip(raster.cam_basis(az, el), M.cam_basis(az, el)):
             assert np.allclose(x, y)
 
 

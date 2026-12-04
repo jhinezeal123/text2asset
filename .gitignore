@@ -28,3 +28,8 @@ node_modules/
 .colab_hold
 results/
 .kaggle_kernel*/
+
+# Forma wasm (GPL-3.0, tải bằng python posttrain/env/forma.py --fetch)
+posttrain/env/_forma/
+# Hullyeah wasm (MIT/Apache-2.0, tải bằng python posttrain/env/hullyeah.py --fetch)
+posttrain/env/_hullyeah/

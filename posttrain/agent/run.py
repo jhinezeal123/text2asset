@@ -1,11 +1,11 @@
 """Chạy vòng "nhìn rồi sửa từng bộ phận" trên nhiều task (các phiên đi đồng bộ theo lượt, chấm chung một pool).
 
-  # model thật (endpoint OpenAI-compatible, vd llama-server / vllm):
-  python agent/run.py --tasks data/targets/tasks.jsonl --blender B --out runs/a1 \
-      --policy api --api http://localhost:8000/v1 --model tencent/Youtu-VL-4B-Instruct [--turns 10] [--stages shape:7,color:3]
-  # model nạp trực tiếp bằng HF (khuyến nghị cho Youtu-VL-4B-Instruct, batch trên GPU):
-  python agent/run.py --tasks data/targets/tasks.jsonl --blender B --out runs/a1 \
-      --policy hf --model tencent/Youtu-VL-4B-Instruct --adapter runs/sft_replay [--batch-gen 4]
+  # model thật (endpoint OpenAI-compatible, vd molmo3-vllm / vllm):
+  python agent/run.py --tasks data/targets/tasks.jsonl --out runs/a1 \
+      --policy api --api http://localhost:8000/v1 --model allenai/Molmo3-4B [--turns 10] [--stages shape:7,color:3]
+  # model nạp trực tiếp bằng HF (khuyến nghị cho Molmo3-4B, batch trên GPU):
+  python agent/run.py --tasks data/targets/tasks.jsonl --out runs/a1 \
+      --policy hf --model allenai/Molmo3-4B --adapter runs/sft_molmo3_replay [--batch-gen 4]
   # bắt đầu từ chương trình có sẵn (vd đầu ra một lượt của student) thay vì để model viết lượt đầu:
   python agent/run.py ... --init-from gen.jsonl          # jsonl {"id", "code"}
   # kiểm tra đường ống không cần model: oracle lắp dần chương trình đáp án theo bộ phận
@@ -34,25 +34,30 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 from agent.auto import AutoConfig, drive  # noqa: E402
 from agent.feedback import _font  # noqa: E402
-from agent.params import find_literals, rewrite  # noqa: E402
+from agent.params import _splice, color_sites, find_literals, rewrite  # noqa: E402
 from agent.program import Program  # noqa: E402
 from agent.session import Session, SessionConfig, evaluate, evaluate_fit  # noqa: E402
 from algo.prompting import load_images, render_template  # noqa: E402
-from models.youtu_vl import DEFAULT_MODEL, load_vlm, prepare_processor_inputs  # noqa: E402
+from models.molmo3 import (  # noqa: E402
+    DEFAULT_IMG_SIZE,
+    DEFAULT_MAX_CROPS,
+    DEFAULT_MODEL,
+    is_molmo3,
+    load_vlm,
+    normalize_messages_for_molmo3,
+    prepare_processor_inputs,
+)
 from sft import bg_aug  # noqa: E402
 
-sys.path.insert(0, os.path.join(HERE, "..", "lib"))
-from api_doc import api_doc, t2a_doc  # noqa: E402
 
 BG = (226, 229, 233)
 
 
 def system_text(path: str | None = None, creature: bool = False) -> str:
+    """System prompt = quy ước của dự án + bảng tra ngôn ngữ do lõi Forma tự in (forma_spec, khớp đúng phiên bản)."""
+    from env.forma import spec
     base = open(path or os.path.join(HERE, "prompts", "system.txt"), encoding="utf-8").read().rstrip()
-    out = base + "\n\n# t2a_lib API\n" + t2a_doc()
-    if creature:
-        out += "\n# creature_lib (organic bodies; can be mixed with t2a_lib)\n" + api_doc()
-    return out
+    return base + "\n\n# Forma-Pipe reference\n" + spec().strip() + "\n"
 
 
 # ---------------------------------------------------------------------------------------------- chính sách
@@ -65,14 +70,17 @@ def _b64(img) -> str:
 class ApiPolicy:
     """Gọi model qua endpoint OpenAI-compatible; mỗi lượt là một hội thoại mới (quan sát đã chứa đủ trạng thái)."""
 
-    def __init__(self, client, sys_text: str, img_size: int = 448, bg=BG):
+    def __init__(self, client, sys_text: str, img_size: int = DEFAULT_IMG_SIZE, bg=BG):
         self.client, self.sys, self.size, self.bg = client, sys_text, img_size, bg
 
     def messages(self, obs) -> list:
         imgs = load_images(obs["images"], self.size, bg=self.bg)
         content = [{"type": "image_url", "image_url": {"url": _b64(im)}} for im in imgs]
         content.append({"type": "text", "text": obs["text"]})
-        return [{"role": "system", "content": self.sys}, {"role": "user", "content": content}]
+        msgs = [{"role": "system", "content": self.sys}, {"role": "user", "content": content}]
+        if is_molmo3(getattr(self.client, "model", "")):
+            return normalize_messages_for_molmo3(msgs)
+        return msgs
 
     def act(self, obs, session) -> str:
         return self.client.chat(self.messages(obs), n=1)[0]
@@ -91,7 +99,7 @@ def _agent_obs_images(paths: list[str], size: int, ref_bg: str, seed_key: str) -
 
 
 class HFPolicy:
-    """Chính sách chạy trực tiếp bằng HF Transformers (batch theo lượt trên 1 GPU, mặc định Youtu-VL-4B)."""
+    """Chính sách chạy trực tiếp bằng HF Transformers (batch theo lượt trên 1 GPU, mặc định Molmo3-4B)."""
 
     def __init__(
         self,
@@ -99,7 +107,8 @@ class HFPolicy:
         sys_text: str,
         *,
         adapter: str = "",
-        img_size: int = 448,
+        img_size: int = DEFAULT_IMG_SIZE,
+        max_crops: int = DEFAULT_MAX_CROPS,
         batch_size: int = 4,
         temperature: float = 0.0,
         max_tokens: int = 1024,
@@ -121,6 +130,7 @@ class HFPolicy:
             merge_adapter=bool(adapter),
             patch_for_train=True,
             omit_logits_when_labels=False,
+            max_crops=max_crops,
         )
         self.model.eval()
         self.processor.tokenizer.padding_side = "left"
@@ -163,7 +173,8 @@ class HFPolicy:
             if self.temperature > 0:
                 gen_kw["temperature"] = self.temperature
             with torch.no_grad():
-                gen_ids = self.model.generate(**enc, **gen_kw)
+                gen_out = self.model.generate(**enc, **gen_kw)
+            gen_ids = gen_out.sequences if hasattr(gen_out, "sequences") else gen_out
             for row in gen_ids[:, p_len:]:
                 out_texts.append(tok.decode(row, skip_special_tokens=True))
         return out_texts
@@ -172,7 +183,6 @@ class HFPolicy:
         return self.act_batch([obs], [session])[0]
 
 
-COLOR_ARG = re.compile(r"""color\s*=\s*("[^"]*"|'[^']*'|\([^()]*\))""")
 
 
 class OraclePolicy:
@@ -189,7 +199,8 @@ class OraclePolicy:
         self.painted: dict = {}
 
     def grey(self, body: str) -> str:
-        body = COLOR_ARG.sub('color="grey"', body)
+        body = _splice(body, [(l, c, el, ec, "0.5, 0.5, 0.5" if kind == "args" else "(0.5, 0.5, 0.5)")
+                              for l, c, el, ec, _, kind in color_sites(body)])
         if self.perturb:
             lits = [l for l in find_literals(body) if not l.frozen and not l.angle]
             body = rewrite(body, {l: l.value * (1 + self.perturb * (1 if i % 2 == 0 else -1))
@@ -203,7 +214,7 @@ class OraclePolicy:
             if s.turn == 0:
                 self.added[s.id] = 1
                 n, b = p.parts[0]
-                return f"```python\n{p.setup}\n# @part {n}\n{self.grey(b)}\n```"
+                return f"```forma\n{p.setup}\n# @part {n}\n{self.grey(b)}\n```"
             if s.turn == self.error_at:
                 return "# @part broken\nthis_function_does_not_exist(1, 2)\n"
             if k >= len(p.parts):
@@ -366,18 +377,19 @@ def parse_stages(s: str) -> tuple:
 
 
 def main():
-    from env.pool import BlenderPool
+    from env.pool import HarnessPool
     from env.reward import RewardConfig
     from algo.rewarder import Rewarder
     ap = argparse.ArgumentParser()
     ap.add_argument("--tasks", nargs="+", required=True)
-    ap.add_argument("--blender", required=True)
+    ap.add_argument("--blender", default=None, help="bỏ qua (lõi Forma không cần Blender)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--policy", choices=["api", "hf", "oracle"], default="api")
     ap.add_argument("--api", default="http://localhost:8000/v1")
     ap.add_argument("--model", default="")
     ap.add_argument("--adapter", default="", help="thư mục LoRA adapter (cho --policy hf)")
-    ap.add_argument("--img-size", type=int, default=448)
+    ap.add_argument("--img-size", type=int, default=DEFAULT_IMG_SIZE)
+    ap.add_argument("--max-crops", type=int, default=DEFAULT_MAX_CROPS)
     ap.add_argument("--batch-gen", type=int, default=4, help="batch size sinh mỗi lượt cho --policy hf")
     ap.add_argument("--ref-bg", default="", help="nền ảnh ref (vd white/grey/texture; rỗng = nền xám mặc định)")
     ap.add_argument("--dtype", default="bfloat16")
@@ -385,7 +397,7 @@ def main():
     ap.add_argument("--oracle", default="", help="jsonl {id, code} chương trình đáp án (cho --policy oracle)")
     ap.add_argument("--init-from", default="", help="jsonl {id, code}: chương trình lượt đầu thay cho model")
     ap.add_argument("--system-prompt", default="")
-    ap.add_argument("--creature-lib", action="store_true", help="thêm tài liệu creature_lib vào system prompt")
+    ap.add_argument("--creature-lib", action="store_true", help="bỏ qua (giữ cho lệnh cũ)")
     ap.add_argument("--turns", type=int, default=8)
     ap.add_argument("--stages", default="shape:8")
     ap.add_argument("--no-auto", action="store_true", help="tắt bước tự động (khớp số/màu, giảm tam giác)")
@@ -428,6 +440,7 @@ def main():
             system_text(a.system_prompt or None, a.creature_lib),
             adapter=a.adapter,
             img_size=a.img_size,
+            max_crops=a.max_crops,
             batch_size=a.batch_gen,
             temperature=a.temperature,
             max_tokens=a.max_tokens,
@@ -438,10 +451,11 @@ def main():
         from search.hill_climb import Client
         key = os.environ.get(a.api_key_env, "EMPTY") if a.api_key_env else "EMPTY"
         policy = ApiPolicy(Client(a.api, a.model, key, a.temperature, a.max_tokens),
-                           system_text(a.system_prompt or None, a.creature_lib))
+                           system_text(a.system_prompt or None, a.creature_lib),
+                           img_size=a.img_size)
     rc = RewardConfig(use_sem=not a.no_sem, rot_invariant=a.rot_invariant, mirror_invariant=a.rot_invariant)
     work = os.path.join(a.out, "render")
-    with BlenderPool(a.blender, workers=a.workers, work_dir=work) as pool:
+    with HarnessPool(workers=a.workers, work_dir=work) as pool:
         rw = Rewarder(pool, rc, work, device=a.device, res=a.res, samples=a.samples, maps=not a.no_maps)
         fit_rw = Rewarder(pool, fit_config(rc), work, res=a.fit_res, samples=1, shading="grey", maps=not a.no_maps)
         auto = None if a.no_auto else AutoConfig(fit_evals=a.fit_evals, fit_parts=a.fit_parts,

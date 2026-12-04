@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import functools
 import importlib.util
+import inspect
 import sys
 import types
 from typing import Any
@@ -79,7 +80,14 @@ def ensure_pydensecrf_stub() -> bool:
     return True
 
 
-def chunked_causal_lm_loss(hidden_states, labels, lm_head, chunk_size: int = 512):
+def chunked_causal_lm_loss(
+    hidden_states,
+    labels,
+    lm_head,
+    chunk_size: int = 512,
+    liger_flce=None,
+    num_items_in_batch=None,
+):
     """Compute shifted causal-LM cross-entropy only on `labels != -100` in small token chunks."""
     import torch
     import torch.nn.functional as F
@@ -94,6 +102,27 @@ def chunked_causal_lm_loss(hidden_states, labels, lm_head, chunk_size: int = 512
     valid_hidden = shift_hidden.reshape(-1, shift_hidden.shape[-1])[valid_mask]
     valid_labels = flat_labels[valid_mask].long()
     total_tokens = valid_labels.numel()
+
+    denom_t = None
+    if num_items_in_batch is not None:
+        if isinstance(num_items_in_batch, torch.Tensor):
+            denom_t = num_items_in_batch.to(device=valid_hidden.device, dtype=torch.float32).clamp(min=1.0)
+        else:
+            denom_t = torch.tensor(float(num_items_in_batch), device=valid_hidden.device, dtype=torch.float32).clamp(min=1.0)
+
+    if (
+        liger_flce is not None
+        and valid_hidden.is_cuda
+        and getattr(lm_head, "bias", None) is None
+        and hasattr(lm_head, "weight")
+        and lm_head.weight.is_floating_point()
+    ):
+        w = lm_head.weight if lm_head.weight.dtype == valid_hidden.dtype else lm_head.weight.to(valid_hidden.dtype)
+        mean_loss = liger_flce(w, valid_hidden.contiguous(), valid_labels.contiguous())
+        if denom_t is not None:
+            return mean_loss * (float(total_tokens) / denom_t)
+        return mean_loss
+
     chunk = max(1, int(chunk_size))
 
     loss_sum = hidden_states.new_zeros((), dtype=torch.float32)
@@ -101,15 +130,92 @@ def chunked_causal_lm_loss(hidden_states, labels, lm_head, chunk_size: int = 512
         end = min(start + chunk, total_tokens)
         logits_chunk = lm_head(valid_hidden[start:end]).float()
         loss_sum = loss_sum + F.cross_entropy(logits_chunk, valid_labels[start:end], reduction="sum")
+    if denom_t is not None:
+        return loss_sum / denom_t
     return loss_sum / total_tokens
 
 
-def _patch_youtu_backbone_gc(backbone) -> None:
+def apply_liger_to_youtu_vl(model) -> tuple[bool, str]:
+    """Patch `YoutuRMSNorm`, `YoutuMLP` (SwiGLU), and fused linear CE on `YoutuVL` with Liger Triton ops."""
+    try:
+        from liger_kernel.transformers.fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
+        from liger_kernel.transformers.rms_norm import LigerRMSNormFunction
+        from liger_kernel.transformers.swiglu import LigerSiLUMulFunction
+    except Exception:
+        try:
+            from liger_kernel.ops.rms_norm import LigerRMSNormFunction
+            from liger_kernel.ops.swiglu import LigerSiLUMulFunction
+            from liger_kernel.transformers.fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
+        except Exception:
+            return False, "not_installed"
+
+    rms_params = list(inspect.signature(LigerRMSNormFunction.forward).parameters.values())[1:]
+
+    def _call_liger_rms(x, w, eps: float):
+        args = []
+        for idx, p in enumerate(rms_params):
+            if idx == 0:
+                args.append(x)
+            elif idx == 1:
+                args.append(w)
+            elif idx == 2:
+                args.append(eps)
+            elif p.name == "offset":
+                args.append(0.0)
+            elif p.name == "casting_mode":
+                args.append("llama")
+            elif p.name == "in_place":
+                args.append(False)
+            elif p.default is not inspect.Parameter.empty:
+                args.append(p.default)
+        return LigerRMSNormFunction.apply(*args)
+
+    def _make_rms_forward(orig_fwd):
+        def _fwd(self, hidden_states):
+            if not hidden_states.is_cuda:
+                return orig_fwd(hidden_states)
+            eps = float(getattr(self, "variance_epsilon", getattr(self, "eps", 1e-6)))
+            return _call_liger_rms(hidden_states, self.weight, eps)
+
+        return _fwd
+
+    def _make_mlp_forward(orig_fwd):
+        def _fwd(self, x):
+            if not x.is_cuda:
+                return orig_fwd(x)
+            return self.down_proj(LigerSiLUMulFunction.apply(self.gate_proj(x), self.up_proj(x)))
+
+        return _fwd
+
+    n_rms = 0
+    n_mlp = 0
+    for mod in model.modules():
+        cname = type(mod).__name__
+        if cname == "YoutuRMSNorm" and not getattr(mod, "_t2a_liger_patched", False):
+            mod.forward = types.MethodType(_make_rms_forward(mod.forward), mod)
+            mod._t2a_liger_patched = True
+            n_rms += 1
+        elif cname == "YoutuMLP" and not getattr(mod, "_t2a_liger_patched", False):
+            cfg = getattr(mod, "config", None)
+            if getattr(cfg, "hidden_act", "silu") == "silu":
+                mod.forward = types.MethodType(_make_mlp_forward(mod.forward), mod)
+                mod._t2a_liger_patched = True
+                n_mlp += 1
+
+    flce = LigerFusedLinearCrossEntropyLoss(ignore_index=-100, reduction="mean")
+    model._t2a_liger_flce = flce
+    return True, f"rmsnorm={n_rms}, swiglu={n_mlp}, flce=True"
+
+
+def _patch_youtu_backbone_gc(backbone, ckpt_skip_layers: int = 0) -> None:
     """Enable real gradient checkpointing inside `YoutuModel.forward`."""
     if getattr(backbone, "_t2a_gc_patched", False):
+        backbone._t2a_ckpt_skip_layers = max(0, int(ckpt_skip_layers))
         return
     import torch
     from transformers.modeling_outputs import BaseModelOutputWithPast
+
+    backbone._t2a_ckpt_skip_layers = max(0, int(ckpt_skip_layers))
 
     # Resolve cache/mask helpers from the remote modeling module dynamically loaded by HF.
     mod = sys.modules.get(type(backbone).__module__)
@@ -166,11 +272,15 @@ def _patch_youtu_backbone_gc(backbone) -> None:
         all_hidden_states = () if output_hidden_states else None
         all_self_attns = () if output_attentions else None
 
+        layers = self.layers[: self.config.num_hidden_layers]
+        n_layers = len(layers)
+        skip_n = max(0, int(getattr(self, "_t2a_ckpt_skip_layers", 0)))
+        gc_cutoff = max(0, n_layers - skip_n)
         use_gc = bool(self.gradient_checkpointing and self.training and hasattr(self, "_gradient_checkpointing_func"))
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+        for layer_idx, decoder_layer in enumerate(layers):
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
-            if use_gc:
+            if use_gc and layer_idx < gc_cutoff:
                 layer_fn = (
                     functools.partial(decoder_layer.__call__, **flash_attn_kwargs)
                     if flash_attn_kwargs
@@ -238,6 +348,8 @@ def patch_youtu_vl_model(
     ce_chunk: int = 512,
     disable_dense_logits: bool = True,
     omit_logits_when_labels: bool = True,
+    use_liger: bool = False,
+    ckpt_skip_layers: int = 0,
 ):
     """Patch a `YoutuVLForConditionalGeneration` instance for batched training & memory efficiency."""
     import torch
@@ -247,11 +359,19 @@ def patch_youtu_vl_model(
     model._t2a_disable_dense_logits = bool(disable_dense_logits)
     model._t2a_omit_logits_when_labels = bool(omit_logits_when_labels)
 
+    if use_liger:
+        liger_ok, liger_msg = apply_liger_to_youtu_vl(model)
+        model._t2a_liger_status = ("active:" if liger_ok else "fallback:") + liger_msg
+    elif not hasattr(model, "_t2a_liger_status"):
+        model._t2a_liger_status = "disabled"
+
     if getattr(model, "_t2a_youtu_patched", False):
+        if hasattr(model, "model"):
+            _patch_youtu_backbone_gc(model.model, ckpt_skip_layers=ckpt_skip_layers)
         return model
 
     if hasattr(model, "model"):
-        _patch_youtu_backbone_gc(model.model)
+        _patch_youtu_backbone_gc(model.model, ckpt_skip_layers=ckpt_skip_layers)
 
     def forward(
         self,
@@ -272,6 +392,7 @@ def patch_youtu_vl_model(
         rope_deltas=None,
         cache_position=None,
         logits_to_keep=0,
+        num_items_in_batch=None,
         **kwargs,
     ):
         output_attentions = output_attentions if output_attentions is not None else self.config.output_attentions
@@ -326,6 +447,8 @@ def patch_youtu_vl_model(
                 labels.to(hidden_states.device),
                 self.lm_head,
                 chunk_size=self._t2a_ce_chunk,
+                liger_flce=getattr(self, "_t2a_liger_flce", None),
+                num_items_in_batch=num_items_in_batch,
             )
 
         if labels is not None and self._t2a_omit_logits_when_labels:
@@ -534,6 +657,8 @@ def load_vlm(
     ce_chunk: int = 512,
     omit_logits_when_labels: bool = True,
     img_tokens: int = 280,
+    use_liger: bool = False,
+    ckpt_skip_layers: int = 0,
 ):
     """Load VLM model + processor, automatically applying Youtu-VL patches and PEFT adapter if given."""
     import torch
@@ -553,9 +678,16 @@ def load_vlm(
     if tok.pad_token_id is None and tok.eos_token_id is not None:
         tok.pad_token = tok.eos_token
 
+    resolved_attn = attn_implementation
+    if resolved_attn == "auto":
+        if torch.cuda.is_available() and importlib.util.find_spec("flash_attn") is not None:
+            resolved_attn = "flash_attention_2"
+        else:
+            resolved_attn = "sdpa"
+
     load_kw: dict[str, Any] = {
         "torch_dtype": dt,
-        "attn_implementation": attn_implementation,
+        "attn_implementation": resolved_attn,
         "token": token,
     }
     if device_map is not None:
@@ -581,12 +713,15 @@ def load_vlm(
         except Exception:
             model = AutoModelForCausalLM.from_pretrained(model_name, **load_kw)
 
+    model._t2a_attn_impl = resolved_attn
     if is_youtu and patch_for_train:
         patch_youtu_vl_model(
             model,
             ce_chunk=ce_chunk,
             disable_dense_logits=True,
             omit_logits_when_labels=omit_logits_when_labels,
+            use_liger=use_liger,
+            ckpt_skip_layers=ckpt_skip_layers,
         )
 
     if adapter_path:

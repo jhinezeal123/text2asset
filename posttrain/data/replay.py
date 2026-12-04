@@ -1,5 +1,8 @@
 """Dữ liệu "mỗi lượt một bộ phận" bằng cách PHÁT LẠI chương trình sinh sẵn (gen_assets) qua harness thật.
 
+Lõi Forma: chương trình gen_assets (t2a_lib) được dịch sang Forma (compile/t2a_forma) trước khi phát lại; nhãn, bản
+"như model viết" và lượt hỏng đều là mã Forma. --from-parquet phát lại đúng các task của parquet pilot cũ.
+
 Mỗi chương trình đáp án (đã chia `# @part`) thành một phiên Session(mode="one_part"). Ở mỗi lượt, chính sách phát lại:
   - ghi NHÃN = việc chuyên gia nên làm ở trạng thái đang thấy (bộ phận kế tiếp với số và màu đúng, sửa, xoá, done);
   - nhưng GỬI vào harness một phiên bản "như model thật": số lệch nhẹ ±3–15%, đôi khi màu gần đúng → các bộ phận đã
@@ -8,7 +11,8 @@ Mỗi chương trình đáp án (đã chia `# @part`) thành một phiên Sessio
     nhãn là sửa đúng bộ phận đó (`fix`) hoặc xoá nó (`delete`) → model học đọc overlay để sửa.
 Loại mẫu: first | add | fix | delete | done. Quan sát (văn bản + 4 ref + 4 render + overlay) do harness dựng thật.
 
-  python data/replay.py --blender B --out OUT [--n-per-cat 50] [--cats car,house,tree,chest,sword] [--workers 4]
+  python data/replay.py --out OUT [--n-per-cat 50] [--cats car,house,tree,chest,sword] [--workers 4]
+  python data/replay.py --out OUT --from-parquet data/datasets/bpy_v2/pilot_v2_part_000.parquet,... --no-sem
 
 Đầu ra OUT/:
   programs.jsonl       chương trình đáp án (kể cả mẫu bị loại, kèm lý do)
@@ -35,60 +39,101 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PT = os.path.join(HERE, "..")
 sys.path.insert(0, PT)
 sys.path.insert(0, HERE)
-from agent.params import find_literals, lib_colors, resolve_color, rewrite  # noqa: E402
+from agent.params import _splice, color_sites, find_literals, fmt, lib_colors, resolve_color, rewrite  # noqa: E402
 from agent.program import Program  # noqa: E402
 
-SOURCE = "gen_assets_v1+replay_v1"
+SOURCE = "gen_assets_v1+replay_forma_v1"
 EXTRA_NAMES = ["extra", "decor", "panel", "knob", "fin", "post", "block", "cap", "plate", "stub"]
 EXTRA_COLORS = ["red", "blue", "yellow", "lime", "orange", "purple", "white", "black", "teal", "hot pink"]
-COLOR_ARG = re.compile(r"""(color\s*=\s*)("[^"]*"|'[^']*')""")
-SWAP = {"box": ["cylinder", "sphere"], "cylinder": ["box", "sphere"], "sphere": ["box", "cylinder"]}
-SWAP_DROP = re.compile(r""",\s*(bevel|sides|segments|axis)\s*=\s*("[^"]*"|'[^']*'|[-\d.]+)""")
+# hình đơn đầu khối: `name = box(a, b, c` | `cyl(r, h` | `sphere(r` (đối số vị trí là số)
+NUM = r"(-?\d+(?:\.\d+)?)"
+PRIM = re.compile(rf"^(\s*\w+\s*=\s*)(box)\(\s*{NUM}\s*,\s*{NUM}\s*,\s*{NUM}|^(\s*\w+\s*=\s*)(cyl)\(\s*{NUM}\s*,\s*{NUM}"
+                  rf"|^(\s*\w+\s*=\s*)(sphere)\(\s*{NUM}")
+SWAP_DROP = re.compile(r""",\s*(segs|axis)\s*=\s*("[^"]*"|'[^']*'|[-\w.]+)""")
+PIPE_DROP = re.compile(r"\s*\|\s*bevel\([^()]*\)")
+
+
+def forma_program(cat: str, seed: int, t2a_code: str | None = None) -> dict | None:
+    """Chương trình gen_assets (t2a_lib) → Forma (compile/t2a_forma), giữ id/category/style/license. None nếu lỗi."""
+    from compile.driver import compile_program
+    from gen_assets import generate
+    g = generate(cat, seed)
+    src = t2a_code if t2a_code is not None else g["code"]
+    c = compile_program(src)
+    if not c["ok"]:
+        return None
+    return dict(g, code=c["code"], parts=c["parts"], t2a_code=src)
 
 
 # ---------------------------------------------------------------------------------------------- biến đổi mã
-def _near_colors(name: str, k: int = 5) -> list:
-    """k tên màu thư viện gần nhất (RGB) với màu `name` (bỏ chính nó)."""
-    rgb = resolve_color(name)
-    if rgb is None:
-        return []
-    cols = []
+def _near_rgb(rgb8: tuple, k: int = 5) -> list:
+    """k màu thư viện (sRGB 8-bit) gần nhất với rgb8, bỏ màu trùng."""
+    cols = set()
     for n in lib_colors():
         c = resolve_color(n)
-        if c is not None and c != rgb:
-            cols.append((sum((a - b) ** 2 for a, b in zip(c, rgb)), n))
-    return [n for _, n in sorted(cols)[:k]]
+        if c is not None:
+            d = sum((a - b) ** 2 for a, b in zip(c, rgb8))
+            if d > 3:                                # lệch làm tròn ≤ 1 mỗi kênh = cùng màu
+                cols.add((d, tuple(c)))
+    return [c for _, c in sorted(cols)[:k]]
+
+
+def _rgb_text(c8, kind):
+    vals = ", ".join(fmt(x / 255, True) for x in c8)
+    return vals if kind == "args" else f"({vals})"
 
 
 def soften(body: str, rng: random.Random, lo: float = 0.03, hi: float = 0.15, color_p: float = 0.4) -> str:
     """Phiên bản "như model viết": mỗi hằng số hình học lệch ±U(lo, hi); mỗi màu (xác suất color_p) đổi sang màu gần."""
     lits = [l for l in find_literals(body) if not l.frozen and not l.angle]
     out = rewrite(body, {l: l.value * (1 + rng.choice((-1, 1)) * rng.uniform(lo, hi)) for l in lits}) if lits else body
+    edits = []
+    for l, c, el, ec, rgb, kind in color_sites(out):
+        if rng.random() < color_p:
+            near = _near_rgb(rgb)
+            if near:
+                edits.append((l, c, el, ec, _rgb_text(rng.choice(near), kind)))
+    return _splice(out, edits) if edits else out
 
-    def col(m):
-        if rng.random() >= color_p:
-            return m.group(0)
-        near = _near_colors(m.group(2)[1:-1])
-        return m.group(1) + f'"{rng.choice(near)}"' if near else m.group(0)
-    return COLOR_ARG.sub(col, out)
+
+def _swap(line: str, rng: random.Random) -> str | None:
+    """Đổi loại hình đầu khối (box ↔ cyl ↔ sphere), quy đổi kích thước; bỏ tham số riêng (segs/axis/bevel)."""
+    m = PRIM.match(line)
+    if not m:
+        return None
+    g = [x for x in m.groups() if x is not None]
+    head, kind, nums = g[0], g[1], [float(x) for x in g[2:]]
+    if kind == "box":
+        r, h = max(nums[0], nums[1]) / 2, nums[2]
+    elif kind == "cyl":
+        r, h = nums[0], nums[1]
+    else:
+        r, h = nums[0], 2 * nums[0]
+    new = rng.choice([k for k in ("box", "cyl", "sphere") if k != kind])
+    f = lambda x: fmt(x, False)  # noqa: E731
+    call = {"box": f"box({f(2 * r)}, {f(2 * r)}, {f(h)}", "cyl": f"cyl({f(r)}, {f(h)}",
+            "sphere": f"sphere({f(max(r, h / 2))}"}[new]
+    rest = line[m.end():]
+    out = head + call + rest
+    out = SWAP_DROP.sub("", out)
+    return PIPE_DROP.sub("", out)
 
 
 def heavy(body: str, rng: random.Random, lo: float = 0.35, hi: float = 0.6, swap_p: float = 0.3) -> str | None:
     """Lượt hỏng kiểu "sai rõ": hằng số lệch ±U(lo, hi) (cùng chiều cho cả bộ phận → to/nhỏ hẳn, dời hẳn chỗ),
-    đôi khi đổi loại hình (box ↔ cylinder ↔ sphere) khi bộ phận chỉ có một lời gọi. None nếu không đổi được gì."""
-    lines = [ln for ln in body.splitlines() if ln.strip()]
+    đôi khi đổi loại hình (box ↔ cyl ↔ sphere) khi bộ phận chỉ có một dòng. None nếu không đổi được gì."""
+    lines = [ln for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     if len(lines) == 1 and rng.random() < swap_p:
-        m = re.match(r"(\s*(?:\w+\s*=\s*)?)(box|cylinder|sphere)\(", lines[0])
-        if m:
-            new = m.group(1) + rng.choice(SWAP[m.group(2)]) + "(" + lines[0][m.end():]
-            return SWAP_DROP.sub("", new)
+        new = _swap(lines[0], rng)
+        if new is not None:
+            return new
     lits = [l for l in find_literals(body) if not l.frozen and not l.angle]
     if not lits:
         return None
     size_sign, pos_sign = rng.choice((-1, 1)), rng.choice((-1, 1))
     m = {}
     for l in lits:
-        is_pos = l.kw == "at" or (l.kw is None and l.argpos == 1 and l.func in ("box", "cylinder", "sphere"))
+        is_pos = l.kw == "at" or l.func == "move"
         sign = pos_sign if is_pos else size_sign
         m[l] = l.value * (1 + sign * rng.uniform(lo, hi))
     return rewrite(body, m)
@@ -112,9 +157,13 @@ def spurious(names: list, parts_bbox: dict, rng: random.Random) -> tuple[str, st
               U(lo[2] + h / 2, max(lo[2] + h / 2, hi[2] - h / 2)))
     else:
         at = (U(lo[0], hi[0]) * 0.6, lo[1] - d / 2 + 0.03, U(lo[2] + h / 2, max(lo[2] + h / 2, hi[2] - h / 2)))
-    fn = rng.choice(["box", "cylinder", "sphere"])
-    f = lambda x: f"{x:.2f}".rstrip("0").rstrip(".").replace("-0", "0") if abs(x) >= 0.005 else "0"  # noqa: E731
-    code = f"{fn}(({f(w)}, {f(d)}, {f(h)}), at=({f(at[0])}, {f(at[1])}, {f(at[2])}), color=\"{rng.choice(EXTRA_COLORS)}\")"
+    fn = rng.choice(["box", "cyl", "sphere"])
+    f = lambda x: fmt(round(x, 2), False)  # noqa: E731
+    at_s = f"at=({f(at[0])}, {f(at[1])}, {f(at[2])})"
+    shape = {"box": f"box({f(w)}, {f(d)}, {f(h)}, {at_s})", "cyl": f"cyl({f(max(w, d) / 2)}, {f(h)}, {at_s})",
+             "sphere": f"sphere({f(max(w, d, h) / 2)}, {at_s})"}[fn]
+    c8 = resolve_color(rng.choice(EXTRA_COLORS))
+    code = f"{name} = {shape} | color({_rgb_text(c8, 'args')})"
     return name, code
 
 
@@ -157,7 +206,7 @@ class ReplayPolicy:
         if s.turn == 0:
             n, b = p.parts[0]
             st["k"] = 1
-            head = p.setup.rstrip() + "\n"
+            head = p.setup.rstrip() + "\n" if p.setup.strip() else ""
             return self._emit(s, "first", f"{head}# @part {n}\n{b}",
                               f"{head}# @part {n}\n{soften(b, r, *self.soft, self.color_p)}", part=n)
         fix, st["fix"] = st["fix"], None
@@ -343,7 +392,7 @@ def summarize(a, programs, rejected, tasks, sessions, rows, timing, store, out_d
     per_prog = (timing["sessions"] + timing["targets"]) / max(len(tasks), 1)
     done = [s.total(s.cur_ev) for s in sessions if s.cur_ev and s.ok(s.cur_ev)]
     md = ["# Pilot dữ liệu mỗi lượt một bộ phận (replay)", "",
-          f"Máy: {os.cpu_count()} CPU, {a.workers} worker Blender, DINO {'tắt' if a.no_sem else 'bật'}, "
+          f"Máy: {os.cpu_count()} CPU, {a.workers} worker harness Forma, DINO {'tắt' if a.no_sem else 'bật'}, "
           f"tự động {'bật' if a.auto else 'tắt'}, seed {a.seed}", "",
           "## Số lượng", "",
           f"- Chương trình sinh: {len(programs)}; bị loại: {len(rejected)}; phiên chạy: {len(sessions)}",
@@ -362,7 +411,7 @@ def summarize(a, programs, rejected, tasks, sessions, rows, timing, store, out_d
            f"- Dựng target: {timing['targets']:.0f}s ({timing['targets'] / max(len(programs), 1):.2f}s/chương trình)",
            f"- Chạy phiên: {timing['sessions']:.0f}s, {n_eval} lần chấm đầy đủ "
            f"({timing['sessions'] / max(n_eval, 1):.2f}s/lần chấm trên cả máy)",
-           f"- Trong Blender mỗi lần chấm: exec p50 {_pct(ex, 0.5):.2f}s, render p50 {_pct(rd, 0.5):.2f}s "
+           f"- Trong harness Forma mỗi lần chấm: exec (Forma eval) p50 {_pct(ex, 0.5):.2f}s, render p50 {_pct(rd, 0.5):.2f}s "
            f"(p90 {_pct(rd, 0.9):.2f}s) — tính trên một worker",
            f"- Xuất webp: {timing['export']:.0f}s, {store.bytes / 1e6:.1f} MB ({len(store.map)} ảnh)",
            f"- **{per_sample:.2f}s/mẫu, {per_prog:.1f}s/chương trình** (cả target) → 10.000 chương trình ≈ "
@@ -386,10 +435,34 @@ def summarize(a, programs, rejected, tasks, sessions, rows, timing, store, out_d
 
 
 # ---------------------------------------------------------------------------------------------- main
+def programs_from_parquet(paths: list) -> tuple[list, list]:
+    """Parquet pilot cũ (mỗi dòng một lượt, nhãn t2a_lib) → chương trình Forma của từng task.
+    Đáp án = mã của các nhãn first/add theo thứ tự lượt (nhãn luôn là mã đúng, kể cả lượt hỏng); id dạng <loại>_<seed>."""
+    import pyarrow.parquet as pq
+    turns = defaultdict(list)
+    for path in paths:
+        t = pq.read_table(path, columns=["task", "turn", "kind", "target", "category", "license"])
+        for r in t.to_pylist():
+            turns[r["task"]].append(r)
+    programs, bad = [], []
+    for task, rows in sorted(turns.items()):
+        rows.sort(key=lambda r: r["turn"])
+        body = "".join(r["target"].rstrip("\n") + "\n" for r in rows if r["kind"] in ("first", "add"))
+        body = re.sub(r"^\s*from\s+t2a_lib\s+import\s+\*\s*\n", "", body, flags=re.M)
+        cat, seed = task.rsplit("_", 1)
+        fp = forma_program(cat, int(seed), "from t2a_lib import *\n" + body)
+        if fp is None or fp["id"] != task:
+            bad.append(task)
+            continue
+        fp["license"] = rows[0].get("license") or fp.get("license")
+        programs.append(fp)
+    return programs, bad
+
+
 def main():
-    from gen_assets import GENERATORS, generate
+    from gen_assets import GENERATORS
     ap = argparse.ArgumentParser()
-    ap.add_argument("--blender", required=True)
+    ap.add_argument("--blender", default=None, help="bỏ qua (lõi Forma không cần Blender)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--work", default="", help="thư mục render tạm (mặc định OUT/_work)")
     ap.add_argument("--n-per-cat", type=int, default=50)
@@ -402,13 +475,15 @@ def main():
     ap.add_argument("--auto", action="store_true", help="bật bước tự động sau mỗi lượt (chậm hơn nhiều)")
     ap.add_argument("--turns", type=int, default=12, help="ngân sách lượt mỗi phiên (≥ số bộ phận + 3)")
     ap.add_argument("--sheets", type=int, default=2, help="số sheet phiên mẫu mỗi loại chép ra OUT")
+    ap.add_argument("--from-parquet", default="", help="phát lại đúng các task của parquet pilot cũ (t2a_lib), "
+                                                       "đáp án lấy từ nhãn first/add rồi dịch sang Forma")
     a = ap.parse_args()
 
     from agent.auto import AutoConfig
     from agent.run import fit_config, run_sessions
     from agent.session import Session, SessionConfig
     from algo.rewarder import Rewarder
-    from env.pool import BlenderPool
+    from env.pool import HarnessPool
     from env.reward import RewardConfig
     from env.targets import build as build_targets
 
@@ -421,15 +496,25 @@ def main():
         except ImportError:
             a.no_sem = True
             print("WARN không có torch/transformers → bỏ DINO", flush=True)
-    programs = [generate(c, a.seed + i) for c in a.cats.split(",") for i in range(a.n_per_cat)]
+    if a.from_parquet:
+        programs, bad = programs_from_parquet(a.from_parquet.split(","))
+        a.cats = ",".join(dict.fromkeys(p["category"] for p in programs))
+    else:
+        programs, bad = [], []
+        for c in a.cats.split(","):
+            for i in range(a.n_per_cat):
+                fp = forma_program(c, a.seed + i)
+                (programs.append(fp) if fp else bad.append(f"{c}_{a.seed + i:05d}"))
+    if bad:
+        print(f"WARN {len(bad)} chương trình không dịch được sang Forma: {bad[:5]}", flush=True)
     by_id = {p["id"]: p for p in programs}
     timing = {}
-    with BlenderPool(a.blender, workers=a.workers, work_dir=work) as pool:
+    with HarnessPool(workers=a.workers, work_dir=work) as pool:
         t0 = time.time()
         tasks = build_targets(pool, [{"id": p["id"], "code": p["code"], "category": p["category"], "style": p["style"],
                                       "license": p["license"]} for p in programs],
                               os.path.join(work, "targets"), res=a.res, samples=a.samples, points=4096,
-                              min_island_frac=0.98)
+                              max_floating=0)
         timing["targets"] = time.time() - t0
         got = {t["id"] for t in tasks}
         rejected = [{"id": p["id"], "reason": "lỗi hoặc vỡ mảnh"} for p in programs if p["id"] not in got]

@@ -1,230 +1,154 @@
-"""Thao tác xác định trên mã nguồn (thuần Python, không cần Blender):
+"""Thao tác xác định trên mã Forma-Pipe (thuần Python, không cần dựng hình):
 
   find_literals   : các hằng số trong một khối + ngữ cảnh (hàm, tên tham số, vị trí) → biết số nào tinh chỉnh được
   rewrite         : ghi giá trị mới vào đúng chỗ (giữ nguyên phần còn lại của code)
-  reduce_sides    : giảm số cạnh/phân đoạn khi vượt ngân sách tam giác (sửa tham số có sẵn hoặc thêm sides=)
-  color_sites     : các chỗ khai báo màu + màu RGB 8-bit (sRGB) mà vật liệu sẽ có
+  reduce_sides    : giảm độ mịn khi vượt ngân sách tam giác (segs= có sẵn ×0.5 hoặc thêm segs=, subsurf(n) → n−1)
+  color_sites     : các chỗ khai báo màu (color(r, g, b), mat(..., color=(r, g, b))) + màu RGB 8-bit
+  recolor         : ghi màu mới vào các chỗ đó
   repair_block    : sửa lỗi cú pháp kiểu máy móc (dòng văn xuôi, dấu ```, đuôi bị cắt cụt)
-  ensure_import   : thêm import còn thiếu (t2a_lib, bpy, math, bmesh, mathutils, random)
+  ensure_import   : Forma không có import → giữ nguyên (giữ tên hàm cho các chỗ gọi cũ)
 
-Hỗ trợ NGANG NHAU t2a_lib và bpy thuần (để harness không thiên vị thư viện — RL sẽ đẩy model về phía được giúp nhiều):
-  - số trong lời gọi (location=, scale=, radius=, …) và trong phép gán (`ob.location = (…)`, `ob.scale.z = …`,
-    `mod.width = …`); số đếm/độ mịn/cờ bị khoá;
-  - góc: `rot=` của t2a_lib và mọi số trong radians()/math.radians() tính bằng độ; rotation/rotation_euler/Euler của
-    bpy tính bằng RADIAN (Lit.rad) → bước dò đổi theo đơn vị;
-  - màu bpy: tuple (r, g, b[, a]) TUYẾN TÍNH ở Base Color/diffuse_color/…default_value, đối số của hàm tên
-    material/color/rgb/mat…, hoặc 4-tuple trong [0, 1] kết thúc bằng 1 → khoá khi khớp hình, khớp màu thì ghi lại
-    đúng dạng tuple tuyến tính; màu t2a_lib (color="red"/"#hex"/tuple sRGB) giữ như cũ;
-  - độ mịn bpy: vertices/segments/ring_count/major_segments/minor_segments (×0.5), subdivisions (−1), phép gán
-    .levels/.render_levels (−1), .segments của bevel (×0.5), primitive_*_add dùng mặc định thì thêm tham số.
+Quy ước của Forma: màu là sRGB hiển thị 0..1; góc tính bằng độ (rot=, rot(...), start=/end= của arc_tube);
+số đếm/độ mịn (segs=, levels, array/radial n, subsurf n, turns) bị khoá; số 0 bị khoá; số nguyên ở phép gán
+trần (`n = 4`) bị khoá, số nguyên trong lời gọi là kích thước (box(1, 2, 1)) nên được khớp.
 """
 from __future__ import annotations
 
 import ast
-import math
 import os
 import re
 from dataclasses import dataclass
 
 LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib", "t2a_lib.py")
 
-# tham số không bao giờ tinh chỉnh liên tục (số đếm, độ mịn, màu, cờ)
-FROZEN_KW = {"sides", "segments", "ring_sides", "vertices", "u_segments", "v_segments", "ring_count", "resolution",
-             "count", "n", "seg", "subdivisions", "levels", "render_levels", "iterations", "cuts", "number_cuts",
-             "steps", "seed", "color", "pattern_color", "base", "belly", "mat", "name", "mirror", "smooth", "axis",
-             "cap", "fingers", "index", "size_px", "major_segments", "minor_segments", "resolution_u",
-             "bevel_resolution", "render_resolution_u", "align", "fill_type", "type", "mode", "operation",
-             "use_auto_smooth", "end_fill_type", "count", "offset_u"}
-FROZEN_CALLS = {"range", "enumerate", "int", "len", "round", "zip", "print", "chr", "ord", "str", "hex"}
-COUNT_ARGS = {"array": {1}, "ring": {1}, "star": {0}, "ngon": {0}, "circle": {1}, "rect": {3}}
-GEOM_KW = {"size", "at", "radius", "thickness", "depth", "location", "scale", "dimensions", "pos", "position",
-           "offset", "step", "center", "radius1", "radius2", "length", "height", "width", "major_radius",
-           "minor_radius", "extrude", "co", "value", "factor", "strength", "relative_offset_displace",
-           "constant_offset_displace"}
-# đối số theo vị trí mang kích thước/toạ độ của các hàm t2a_lib (số nguyên ở đây vẫn được khớp)
-GEOM_ARGS = {"box": {0, 1}, "wedge": {0, 1}, "cylinder": {0, 1}, "cone": {0, 1}, "sphere": {0, 1}, "torus": {0, 1, 2},
-             "lathe": {0, 1}, "extrude": {0, 1, 2}, "capsule": {0, 1, 2}, "tube": {0, 1}, "move": {0, 1, 2},
-             "copy": {0, 1, 2}, "scale": {0}, "rect": {0, 1, 2}, "circle": {0}, "star": {1, 2}, "ngon": {1},
-             "loft": {0}, "sweep": {0, 1}, "hull": {0}, "taper": {1}}
-# đối số vị trí là góc (độ) của các hàm biến dạng
-ANGLE_ARGS = {"bend": {1}, "twist": {1}}
-# đối số vị trí không bao giờ tinh chỉnh: đỉnh/mặt của mesh() (thường rất nhiều số; chỉ khớp at=/rot=)
-FROZEN_ARGS = {"mesh": {0, 1}}
-ANGLE_KW = {"rot", "rotation", "rotation_euler", "angle", "curl", "sweep"}
-SIDES_KW = {"sides": 6, "segments": 6, "vertices": 6, "u_segments": 6, "ring_sides": 4, "v_segments": 4,
-            "ring_count": 4, "resolution": 4, "major_segments": 8, "minor_segments": 4}
-SIDES_DEFAULT = {"cylinder": [("sides", 16)], "cone": [("sides", 16)], "sphere": [("segments", 16)],
-                 "torus": [("sides", 20)], "lathe": [("sides", 16)], "capsule": [("sides", 12)], "tube": [("sides", 8)],
-                 "loft": [("sides", 12)],
-                 # bpy: mặc định của primitive (32 cạnh…) → thêm tham số đã giảm
-                 "primitive_uv_sphere_add": [("segments", 32), ("ring_count", 16)],
-                 "primitive_cylinder_add": [("vertices", 32)], "primitive_cone_add": [("vertices", 32)],
-                 "primitive_circle_add": [("vertices", 32)],
-                 "primitive_torus_add": [("major_segments", 48), ("minor_segments", 12)]}
-# bpy: số nguyên giảm bằng phép trừ (mức chia nhỏ), (sàn)
-STEP_DOWN = {"subdivisions": 1, "levels": 0, "render_levels": 0}
-# bpy: thuộc tính gán trực tiếp → (cách giảm, sàn): "half" nhân 0.5, "dec" trừ 1
-ASSIGN_SIDES = {"levels": ("dec", 0), "render_levels": ("dec", 0), "segments": ("half", 1), "resolution_u": ("half", 2),
-                "bevel_resolution": ("half", 0), "render_resolution_u": ("half", 2), "vertices": ("half", 6)}
-# bpy: thuộc tính/khoá mang màu hoặc thông số vật liệu → khoá khi khớp hình
-COLOR_ATTRS = {"default_value", "diffuse_color", "color", "base_color", "emission_color", "specular_color"}
-COLOR_FUNC = re.compile(r"(?i)(material|colou?r|rgba?|^mat$|^mat_|_mat$|^make_mat|^new_mat|paint|shader)")
-# bpy: góc tính bằng radian (trừ khi nằm trong radians())
-RAD_KW = {"rotation", "rotation_euler", "angle"}
-RAD_FUNCS = {"Euler"}
-XYZ = {"x", "y", "z", "w"}
-_T2A_FUNCS = None
-
-
-def t2a_funcs() -> set:
-    """Tên hàm công khai của t2a_lib (để biết lời gọi nào theo quy ước của thư viện: rot= theo độ, màu sRGB)."""
-    global _T2A_FUNCS
-    if _T2A_FUNCS is None:
-        try:
-            tree = ast.parse(open(LIB, encoding="utf-8").read())
-            _T2A_FUNCS = {n.name for n in tree.body if isinstance(n, ast.FunctionDef) and not n.name.startswith("_")}
-        except OSError:
-            _T2A_FUNCS = set(GEOM_ARGS) | {"paint", "get", "array", "ring", "mirror", "cut", "bend", "twist", "mesh"}
-    return _T2A_FUNCS
-
-
-def _assign_attr(node) -> str | None:
-    """Tên thuộc tính đích của phép gán: ob.scale → scale, ob.location.z → location, ob.location[2] → location,
-    p.inputs["Roughness"].default_value → default_value; biến thường → None."""
-    t = node
-    if isinstance(t, ast.Subscript):
-        t = t.value
-    if isinstance(t, ast.Attribute):
-        if t.attr in XYZ and isinstance(t.value, ast.Attribute):
-            return t.value.attr
-        return t.attr
-    return None
-
-
-def _is_color_tuple(n) -> bool:
-    if not isinstance(n, (ast.Tuple, ast.List)) or len(n.elts) not in (3, 4):
-        return False
-    vals = [_num(e) for e in n.elts]
-    return all(v is not None and 0 <= v <= 1 for v in vals)
+FROZEN_KW = {"segs", "subdivs", "mode", "levels", "n", "turns", "crease", "open_top", "closed", "faces", "edges", "axis", "metallic",
+             "roughness", "color", "holes", "name", "size_px"}
+COUNT_ARG0 = {"array", "pattern_linear", "radial", "pattern_radial", "subsurf"}
+COLOR_CALLS = {"color", "mat"}
+ANGLE_KW = {"rot", "start", "end", "angle"}
+ANGLE_CALLS = {"rot"}
+# lời gọi + độ mịn mặc định của Forma → thêm segs= đã giảm khi vượt ngân sách
+SEGS_DEFAULT = {"cyl": 32, "cone": 32, "sphere": 32, "torus": 32, "revolve": 32, "pipe": 32, "loft": 24,
+                "thread": 28}
+SEGS_FLOOR = {"sphere": 8, "torus": 8, "loft": 8, "thread": 12}
+SYNTAX_ERR = re.compile(r"unexpected|expected .*, got|unterminated|invalid (number|token|character)", re.I)
 
 
 @dataclass(eq=False)
 class Lit:
     line: int          # 1-based
-    col: int           # vị trí ký tự (không phải byte)
+    col: int           # vị trí ký tự
     end_line: int
     end_col: int
     value: float
     is_int: bool
-    func: str | None   # hàm gần nhất bao quanh
-    kw: str | None     # tên tham số keyword gần nhất bao quanh
-    argpos: int | None
+    func: str | None   # lời gọi gần nhất bao quanh
+    kw: str | None     # tên tham số keyword của lời gọi đó (đối số hiện tại)
+    argpos: int | None # chỉ số đối số (vị trí) của lời gọi đó
     angle: bool
     frozen: bool
-    rad: bool = False  # góc tính bằng radian (bpy) — bước dò phải đổi đơn vị
+    rad: bool = False  # Forma luôn dùng độ (giữ trường cho các chỗ gọi cũ)
 
     @property
     def key(self):
         return (self.line, self.col)
 
 
-def _func_name(call: ast.Call) -> str | None:
-    f = call.func
-    if isinstance(f, ast.Name):
-        return f.id
-    if isinstance(f, ast.Attribute):
-        return f.attr
-    return None
+# ---------------------------------------------------------------------------------------------- tách token
+_TOK = re.compile(r"""
+    (?P<comment>\#[^\n]*)
+  | (?P<str>"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)
+  | (?P<num>(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?)
+  | (?P<id>[A-Za-z_][A-Za-z0-9_]*)
+  | (?P<nl>\n)
+  | (?P<op>==|[-+*/=(),\[\]|:<>%^.])
+  | (?P<ws>[ \t\r]+)
+  | (?P<other>.)
+""", re.X)
 
 
-def _char_col(lines_b: list, line: int, col: int) -> int:
-    return len(lines_b[line - 1][:col].decode("utf-8", "replace"))
+def tokens(code: str):
+    """[(kind, text, line, col, end_line, end_col)] (dòng 1-based, cột ký tự), bỏ khoảng trắng."""
+    out, line, lstart = [], 1, 0
+    for m in _TOK.finditer(code):
+        k = m.lastgroup
+        if k == "nl":
+            out.append(("nl", "\n", line, m.start() - lstart, line, m.start() - lstart + 1))
+            line, lstart = line + 1, m.end()
+            continue
+        if k == "ws":
+            continue
+        out.append((k, m.group(), line, m.start() - lstart, line, m.end() - lstart))
+    return out
 
 
-def _num(node):
-    """Giá trị số của Constant hoặc -Constant (không tính bool)."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
-        return node.value
-    if (isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd))
-            and isinstance(node.operand, ast.Constant) and isinstance(node.operand.value, (int, float))
-            and not isinstance(node.operand.value, bool)):
-        return -node.operand.value if isinstance(node.op, ast.USub) else node.operand.value
-    return None
+class _Frame:
+    __slots__ = ("func", "kind", "argpos", "kw", "at_start")
+
+    def __init__(self, func, kind):
+        self.func, self.kind, self.argpos, self.kw, self.at_start = func, kind, 0, None, True
 
 
-def _parents(tree):
-    par = {}
-    for n in ast.walk(tree):
-        for c in ast.iter_child_nodes(n):
-            par[c] = n
-    return par
+def _walk(code: str):
+    """Duyệt token kèm ngăn xếp ngoặc. Sinh (token, stack, unary_minus_token | None)."""
+    toks = [t for t in tokens(code) if t[0] != "comment"]
+    stack: list[_Frame] = []
+    prev = None
+    for i, t in enumerate(toks):
+        k, s = t[0], t[1]
+        if k == "op" and s in "([":
+            func = prev[1] if (s == "(" and prev is not None and prev[0] == "id") else None
+            stack.append(_Frame(func, "call" if func else ("tuple" if s == "(" else "list")))
+        elif k == "op" and s in ")]":
+            if stack:
+                stack.pop()
+            if stack:
+                stack[-1].at_start = False
+        elif k == "op" and s == ",":
+            if stack:
+                stack[-1].argpos += 1
+                stack[-1].kw, stack[-1].at_start = None, True
+        elif k == "id" and stack and stack[-1].at_start and i + 1 < len(toks) and toks[i + 1][1] == "=" \
+                and stack[-1].kind == "call":
+            stack[-1].kw = s
+        elif k == "nl" and not stack:
+            pass
+        else:
+            if k == "num":
+                neg = None
+                if prev is not None and prev[1] == "-":
+                    pp = toks[i - 2] if i >= 2 else None
+                    if pp is None or (pp[0] in ("op", "nl") and pp[1] not in (")", "]")):
+                        neg = prev
+                yield t, stack, neg
+            if stack and not (k == "op" and s == "="):
+                stack[-1].at_start = False
+        prev = t
 
 
 def find_literals(code: str) -> list:
     """Mọi hằng số (kể cả số âm) trong code, kèm ngữ cảnh và cờ frozen (không nên tinh chỉnh)."""
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return []
-    par = _parents(tree)
-    lines_b = [l.encode("utf-8") for l in code.splitlines(keepends=True)] or [b""]
-    out, seen = [], set()
-    for node in ast.walk(tree):
-        v = _num(node)
-        if v is None or id(node) in seen:
-            continue
-        if isinstance(node, ast.UnaryOp):
-            seen.add(id(node.operand))
-        elif isinstance(par.get(node), ast.UnaryOp) and _num(par[node]) is not None:
-            continue  # số dương bên trong -x: đã tính ở nút UnaryOp
-        func = kw = argpos = top_arg = None
-        in_frozen_call = in_subscript = in_radians = in_color = False
-        kw_func = None  # hàm sở hữu keyword kw
-        child, p = node, par.get(node)
-        while p is not None:
-            if isinstance(p, ast.keyword) and kw is None and func is None:
-                kw = p.arg
-            if isinstance(p, ast.Subscript) and child is not p.value:
-                in_subscript = True
-            if isinstance(p, ast.Call):
-                name = _func_name(p)
-                if func is None:
-                    func = name
-                    if child in p.args:
-                        argpos = top_arg = p.args.index(child)
-                if kw is not None and kw_func is None:
-                    kw_func = name
-                if name in FROZEN_CALLS:
-                    in_frozen_call = True
-                if name == "radians":
-                    in_radians = True
-                if name and COLOR_FUNC.search(name):
-                    in_color = True
-            if _is_color_tuple(p) and len(p.elts) == 4 and _num(p.elts[3]) == 1:
-                in_color = True  # (r, g, b, 1) của bpy
-            if isinstance(p, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
-                tgt = p.targets[0] if isinstance(p, ast.Assign) else p.target
-                at = _assign_attr(tgt)
-                if at in COLOR_ATTRS:
-                    in_color = True
-                if kw is None and func is None and at is not None:
-                    kw = at  # ob.scale = (…), mod.width = …: coi tên thuộc tính như tên tham số
-                break
-            child, p = p, par.get(p)
-        is_int = isinstance(v, int)
-        t2a_call = (kw_func or func) in t2a_funcs()
-        angle = kw in ANGLE_KW or func == "radians" or in_radians or func in RAD_FUNCS or (
-            kw is None and top_arg in ANGLE_ARGS.get(func, ()))
-        rad = angle and not in_radians and func != "radians" and not t2a_call and (kw in RAD_KW or func in RAD_FUNCS)
-        frozen = (v == 0 or in_frozen_call or in_subscript or in_color or kw in FROZEN_KW
-                  or (kw is None and top_arg in FROZEN_ARGS.get(func, ()))
-                  or (func in COUNT_ARGS and argpos in COUNT_ARGS[func] and kw is None)
-                  or (is_int and kw not in GEOM_KW and not angle
-                      and not (kw is None and func in GEOM_ARGS and top_arg in GEOM_ARGS[func])))
-        out.append(Lit(node.lineno, _char_col(lines_b, node.lineno, node.col_offset), node.end_lineno,
-                       _char_col(lines_b, node.end_lineno, node.end_col_offset), float(v), is_int, func, kw, argpos,
-                       angle, frozen, rad))
-    out.sort(key=lambda l: (l.line, l.col))
+    out = []
+    for t, stack, neg in _walk(code):
+        txt = t[1]
+        v = float(txt)
+        is_int = re.fullmatch(r"\d+", txt) is not None
+        if neg is not None:
+            v = -v
+        call = next((f for f in reversed(stack) if f.kind == "call"), None)
+        func = call.func if call else None
+        kw = call.kw if call else None
+        argpos = call.argpos if call else None
+        calls = [f for f in stack if f.kind == "call"]
+        in_color = any(f.func in COLOR_CALLS and (f.func == "color" or f.kw == "color") for f in calls)
+        angle = kw in ANGLE_KW or func in ANGLE_CALLS
+        frozen = (v == 0 or in_color or kw in FROZEN_KW
+                  or (func in COUNT_ARG0 and argpos == 0 and kw is None)
+                  or (func == "thread" and argpos == 3 and kw is None)
+                  or (func in ("text3d", "inspect", "section", "clearance") and kw is None)
+                  or (is_int and not stack))
+        s0 = neg if neg is not None else t
+        out.append(Lit(s0[2], s0[3], t[4], t[5], v, is_int, func, kw, argpos, angle, frozen))
     return out
 
 
@@ -257,54 +181,79 @@ def rewrite(code: str, values: dict) -> str:
 
 
 # ---------------------------------------------------------------------------------------------- ngân sách tam giác
-def reduce_sides(code: str, factor: float = 0.5) -> tuple:
-    """Giảm độ mịn: tham số sides/segments… có sẵn nhân factor (có sàn), lời gọi t2a_lib dùng mặc định thì thêm tham số.
-    Trả về (code mới, số chỗ đã sửa)."""
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return code, 0
-    lines_b = [l.encode("utf-8") for l in code.splitlines(keepends=True)]
-    lines = code.splitlines(keepends=True)
-    edits = []
+def _calls(code: str):
+    """[(tên, tok '(' , tok ')' , {kw: token số}, [token số đối số vị trí 0])] của mọi lời gọi."""
+    toks = [t for t in tokens(code) if t[0] not in ("comment",)]
+    out, stack = [], []
+    for i, t in enumerate(toks):
+        if t[1] == "(":
+            name = toks[i - 1][1] if i and toks[i - 1][0] == "id" else None
+            stack.append({"name": name, "open": t, "kw": {}, "arg0": None, "argpos": 0, "cur_kw": None, "i": i})
+        elif t[1] in ("[",):
+            stack.append(None)
+        elif t[1] == "]":
+            if stack:
+                stack.pop()
+        elif t[1] == ")":
+            if stack:
+                f = stack.pop()
+                if f is not None and f["name"]:
+                    f["close"] = t
+                    f["prev"] = toks[i - 1]
+                    out.append(f)
+        elif stack and stack[-1] is not None:
+            f = stack[-1]
+            if t[1] == ",":
+                f["argpos"] += 1
+                f["cur_kw"] = None
+            elif t[0] == "id" and i + 1 < len(toks) and toks[i + 1][1] == "=":
+                f["cur_kw"] = t[1]
+                f["kw"][t[1]] = None
+            elif t[0] == "num" and toks[i - 1][1] in ("(", ",", "="):
+                if f["cur_kw"] and f["kw"].get(f["cur_kw"]) is None:
+                    f["kw"][f["cur_kw"]] = t
+                elif f["argpos"] == 0 and f["cur_kw"] is None:
+                    f["arg0"] = t
+    return out
 
-    def put(vnode, nv):
-        c0 = _char_col(lines_b, vnode.lineno, vnode.col_offset)
-        c1 = _char_col(lines_b, vnode.end_lineno, vnode.end_col_offset)
-        edits.append((vnode.lineno, c0, vnode.end_lineno, c1, str(nv)))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            at = _assign_attr(node.targets[0])
-            v = _num(node.value)
-            if at in ASSIGN_SIDES and isinstance(v, int):  # mod.levels = 3, bev.segments = 4, …
-                how, floor = ASSIGN_SIDES[at]
-                nv = max(floor, v - 1 if how == "dec" else int(round(v * factor)))
+
+def reduce_sides(code: str, factor: float = 0.5) -> tuple:
+    """Giảm độ mịn: segs= có sẵn nhân factor (có sàn), lời gọi dùng mặc định thì thêm segs=, subsurf(n) → n−1.
+    Trả về (code mới, số chỗ đã sửa)."""
+    edits = []
+    for f in _calls(code):
+        name = f["name"]
+        t = f["kw"].get("segs")
+        if name in SEGS_DEFAULT:
+            floor = SEGS_FLOOR.get(name, 6)
+            if t is not None:
+                v = int(float(t[1]))
+                nv = max(floor, int(round(v * factor)))
                 if nv < v:
-                    put(node.value, nv)
-            continue
-        if not isinstance(node, ast.Call):
-            continue
-        name = _func_name(node)
-        has = set()
-        for k in node.keywords:
-            v = _num(k.value)
-            if k.arg in SIDES_KW:
-                has.add(k.arg)
-                if isinstance(v, int):
-                    nv = max(SIDES_KW[k.arg], int(round(v * factor)))
-                    if nv < v:
-                        put(k.value, nv)
-            elif k.arg in STEP_DOWN and isinstance(v, int) and v - 1 >= STEP_DOWN[k.arg]:
-                put(k.value, v - 1)
-        if name in SIDES_DEFAULT and not any(k.arg is None for k in node.keywords):
-            add = [(kwn, max(SIDES_KW[kwn], int(round(dv * factor)))) for kwn, dv in SIDES_DEFAULT[name]
-                   if kwn not in has]
-            if add:
-                el = node.end_lineno
-                ec = _char_col(lines_b, el, node.end_col_offset) - 1  # vị trí dấu ')'
-                before = "".join(lines[:el - 1]) + lines[el - 1][:ec]
-                sep = "" if before.rstrip().endswith("(") else " " if before.rstrip().endswith(",") else ", "
-                edits.append((el, ec, el, ec, sep + ", ".join(f"{k}={v}" for k, v in add)))
+                    edits.append((t[2], t[3], t[4], t[5], str(nv)))
+            elif "segs" not in f["kw"]:
+                nv = max(floor, int(round(SEGS_DEFAULT[name] * factor)))
+                c = f["close"]
+                sep = "" if f["prev"][1] == "(" else " " if f["prev"][1] == "," else ", "
+                edits.append((c[2], c[3], c[2], c[3], f"{sep}segs={nv}"))
+        elif name == "subsurf":
+            t = f["kw"].get("levels") or f["arg0"]
+            if t is not None and int(float(t[1])) > 1:
+                edits.append((t[2], t[3], t[4], t[5], str(int(float(t[1])) - 1)))
+        elif name == "deform":            # biến dạng chia nhỏ lưới (mặc định 8–16 mỗi cạnh) → giảm độ chia
+            t = f["kw"].get("subdivs")
+            if t is not None:
+                v = int(float(t[1]))
+                if v > 2:
+                    edits.append((t[2], t[3], t[4], t[5], str(max(2, int(round(v * factor))))))
+            elif "subdivs" not in f["kw"]:
+                c = f["close"]
+                edits.append((c[2], c[3], c[2], c[3], ", subdivs=4"))
+        elif name == "bevel":
+            t = f["kw"].get("segs")
+            if t is not None and int(float(t[1])) > 1:
+                v = int(float(t[1]))
+                edits.append((t[2], t[3], t[4], t[5], str(max(1, int(round(v * factor))))))
     return (_splice(code, edits), len(edits)) if edits else (code, 0)
 
 
@@ -313,6 +262,7 @@ _COLORS = None
 
 
 def lib_colors() -> dict:
+    """Bảng tên màu (của t2a_lib, dùng khi dịch dữ liệu cũ)."""
     global _COLORS
     if _COLORS is None:
         tree = ast.parse(open(LIB, encoding="utf-8").read())
@@ -322,7 +272,7 @@ def lib_colors() -> dict:
 
 
 def resolve_color(v) -> tuple | None:
-    """Như t2a_lib._rgb nhưng trả về RGB 8-bit (khớp tên vật liệu t2a_rrggbb_mat); None nếu không hiểu."""
+    """Tên / "#hex" / tuple 0..1 hoặc 0..255 → RGB 8-bit; None nếu không hiểu."""
     if isinstance(v, str):
         s = v.strip().lower()
         s = lib_colors().get(s, lib_colors().get(s.replace("_", " "), s))
@@ -340,75 +290,68 @@ def resolve_color(v) -> tuple | None:
     return tuple(int(round(min(1.0, max(0.0, x)) * 255)) for x in c)
 
 
-def lin_to_srgb8(c) -> tuple:
-    """Màu tuyến tính (Blender) → sRGB 8-bit, giống harness._lin_to_hex (OETF của view transform Standard)."""
-    out = []
-    for x in list(c)[:3]:
-        x = min(1.0, max(0.0, float(x)))
-        x = x * 12.92 if x <= 0.0031308 else 1.055 * x ** (1 / 2.4) - 0.055
-        out.append(int(round(max(0.0, min(1.0, x)) * 255)))
-    return tuple(out)
+def _num_tok(toks, i):
+    """Số (có thể âm) bắt đầu ở token i → (giá trị, token đầu, token cuối, i kế tiếp) hoặc None."""
+    sign = 1.0
+    j = i
+    if j < len(toks) and toks[j][1] in "-+" and toks[j][0] == "op":
+        sign = -1.0 if toks[j][1] == "-" else 1.0
+        j += 1
+    if j < len(toks) and toks[j][0] == "num":
+        return sign * float(toks[j][1]), toks[i], toks[j], j + 1
+    return None
 
 
-def srgb8_to_lin(rgb) -> tuple:
-    out = []
-    for v in rgb:
-        c = v / 255.0
-        out.append(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4)
-    return tuple(out)
+def _triple(toks, i, close):
+    """Ba số cách nhau bởi dấu phẩy bắt đầu ở i, kết thúc bằng `close` → (rgb, tok đầu, tok cuối) hoặc None."""
+    vals, first, last = [], None, None
+    j = i
+    for k in range(3):
+        r = _num_tok(toks, j)
+        if r is None:
+            return None
+        v, a, b, j = r
+        first = first or a
+        last = b
+        vals.append(v)
+        if k < 2:
+            if j >= len(toks) or toks[j][1] != ",":
+                return None
+            j += 1
+    if j < len(toks) and toks[j][1] == ",":
+        j += 1   # dấu phẩy thừa
+    if j >= len(toks) or toks[j][1] != close:
+        return None
+    return vals, first, last
 
 
 def color_sites(code: str) -> list:
-    """[(line, col, end_line, end_col, rgb8 sRGB, kind)] — kind "t2a": tham số color=… / paint(part, color) của
-    t2a_lib (tên, "#hex" hoặc tuple sRGB); kind "lin": tuple màu TUYẾN TÍNH của bpy (Base Color, diffuse_color,
-    đối số của hàm material/color…, hoặc (r, g, b, 1))."""
-    try:
-        tree = ast.parse(code)
-    except SyntaxError:
-        return []
-    lines_b = [l.encode("utf-8") for l in code.splitlines(keepends=True)]
-    t2a = t2a_funcs()
-    roots, lin = [], []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            name = _func_name(node)
-            lib_call = name in t2a
-            for k in node.keywords:
-                if k.arg == "color" and lib_call:
-                    roots.append(k.value)
-                elif k.arg in COLOR_ATTRS or (name and COLOR_FUNC.search(name)):
-                    lin.append(k.value)
-            if name == "paint" and len(node.args) >= 2:
-                roots.append(node.args[1])
-            elif name and COLOR_FUNC.search(name) and not lib_call:
-                lin += list(node.args)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
-            tgt = node.targets[0] if isinstance(node, ast.Assign) else node.target
-            if _assign_attr(tgt) in COLOR_ATTRS and node.value is not None:
-                lin.append(node.value)
-        if _is_color_tuple(node) and len(node.elts) == 4 and _num(node.elts[3]) == 1:
-            lin.append(node)
-    out, seen = [], set()
-
-    def add(n, rgb, kind):
-        if rgb is None or id(n) in seen:
-            return
-        seen.add(id(n))
-        out.append((n.lineno, _char_col(lines_b, n.lineno, n.col_offset), n.end_lineno,
-                    _char_col(lines_b, n.end_lineno, n.end_col_offset), rgb, kind))
-    for r in roots:
-        for n in ast.walk(r):
-            if isinstance(n, ast.Constant) and isinstance(n.value, str):
-                add(n, resolve_color(n.value), "t2a")
-            elif isinstance(n, (ast.Tuple, ast.List)):
-                vals = [_num(e) for e in n.elts]
-                if len(vals) in (3, 4) and all(x is not None for x in vals):
-                    add(n, resolve_color(vals), "t2a")
-    for r in lin:
-        for n in ast.walk(r):
-            if _is_color_tuple(n):
-                add(n, lin_to_srgb8([_num(e) for e in n.elts]), "lin")
-    out.sort(key=lambda x: (x[0], x[1]))
+    """[(line, col, end_line, end_col, rgb8, kind)] — kind "args": ba đối số của color(r, g, b);
+    kind "tuple": (r, g, b) sau color= (mat(...)). Màu là sRGB hiển thị 0..1."""
+    toks = [t for t in tokens(code) if t[0] not in ("comment", "nl")]
+    out = []
+    for i, t in enumerate(toks):
+        if t[0] == "id" and t[1] == "color" and i + 1 < len(toks):
+            nxt = toks[i + 1][1]
+            if nxt == "(" and not (i and toks[i - 1][1] == "="):
+                r = _triple(toks, i + 2, ")")
+                kind = "args"
+            elif nxt == "=" and i + 2 < len(toks) and toks[i + 2][1] in "([":
+                r = _triple(toks, i + 3, ")" if toks[i + 2][1] == "(" else "]")
+                kind = "tuple"
+                if r is not None:
+                    a = toks[i + 2]
+                    vals, _, b = r
+                    close = next(x for x in toks[toks.index(b) + 1:] if x[1] in ")]")
+                    r = (vals, a, close)
+            else:
+                continue
+            if r is None:
+                continue
+            vals, a, b = r
+            if not all(0 <= v <= 1 for v in vals):
+                continue
+            out.append((a[2], a[3], b[4], b[5], tuple(int(round(v * 255)) for v in vals), kind))
     return out
 
 
@@ -420,27 +363,14 @@ def _match(rgb, mapping, tol=1):
 
 
 def recolor(code: str, mapping: dict) -> tuple:
-    """mapping: {rgb8 cũ (sRGB): '#rrggbb' mới} → (code mới, số chỗ đã đổi). Màu t2a_lib ghi thành "#hex"; tuple
-    tuyến tính của bpy ghi lại thành tuple tuyến tính (giữ phần tử alpha nếu có). Khớp màu cũ sai lệch ≤ 1."""
+    """mapping: {rgb8 cũ: '#rrggbb' mới} → (code mới, số chỗ đã đổi). Khớp màu cũ sai lệch ≤ 1."""
     edits = []
     for l, c, el, ec, rgb, kind in color_sites(code):
         new = _match(rgb, mapping)
         if new is None:
             continue
-        if kind == "t2a":
-            edits.append((l, c, el, ec, f'"{new}"'))
-            continue
-        lin = srgb8_to_lin(tuple(int(new[i:i + 2], 16) for i in (1, 3, 5)))
-        old = code.splitlines()[l - 1][c:ec] if l == el else ""
-        alpha = ""
-        try:
-            node = ast.parse(old, mode="eval").body if old else None
-            if isinstance(node, (ast.Tuple, ast.List)) and len(node.elts) == 4:
-                alpha = ", " + ast.unparse(node.elts[3])
-        except SyntaxError:
-            pass
-        open_, close = ("[", "]") if old.startswith("[") else ("(", ")")
-        edits.append((l, c, el, ec, open_ + ", ".join(fmt(x) for x in lin) + alpha + close))
+        vals = ", ".join(fmt(int(new[i:i + 2], 16) / 255, True) for i in (1, 3, 5))
+        edits.append((l, c, el, ec, vals if kind == "args" else f"({vals})"))
     return (_splice(code, edits), len(edits)) if edits else (code, 0)
 
 
@@ -451,66 +381,56 @@ _PROSE = re.compile(r"^\s*[A-Za-z][A-Za-z0-9 ,;'’\"\-]*[.!?:]?\s*$")
 def _prose(line: str) -> bool:
     s = line.strip()
     return bool(s) and (s.startswith("```") or (_PROSE.match(s) is not None and len(s.split()) >= 3
-                                                 and not re.match(r"^(import|from|return|pass|del|global)\b", s)))
+                                                 and "=" not in s and "|" not in s))
+
+
+def syntax_error(code: str):
+    """Lỗi cú pháp Forma (chỉ phân tích, không dựng hình) → (dòng, thông báo) hoặc None. Biến chưa định nghĩa (khối
+    tham chiếu khối khác) không tính là lỗi cú pháp."""
+    from env.forma import FormaError, FormaSession, FormaTrap
+    global _SYN
+    try:
+        _SYN
+    except NameError:
+        _SYN = None
+    if _SYN is None:
+        _SYN = FormaSession(mem_mb=256, fuel=30_000_000)
+    try:
+        _SYN.eval(code, strict=False)
+    except FormaTrap:
+        return None                  # hết fuel khi dựng hình: đã qua bước phân tích
+    except FormaError as e:
+        msg = str(e)
+        if SYNTAX_ERR.search(msg):
+            m = re.search(r"line (\d+)", msg)
+            return (int(m.group(1)) if m else len(code.splitlines())), msg
+    return None
 
 
 def repair_block(text: str) -> tuple:
     """Sửa máy móc một khối: chú thích hoá dòng văn xuôi / dấu ```, cắt đuôi bị cụt (≤ 8 dòng cuối).
     Trả về (mã, ghi chú) — không sửa được thì trả nguyên văn."""
-    try:
-        ast.parse(text)
+    if syntax_error(text) is None:
         return text, []
-    except SyntaxError:
-        pass
     lines = text.splitlines()
     notes = []
     for _ in range(12):
-        try:
-            ast.parse("\n".join(lines))
+        err = syntax_error("\n".join(lines))
+        if err is None:
             return "\n".join(lines), notes
-        except SyntaxError as e:
-            L = (e.lineno or len(lines))
-            if 1 <= L <= len(lines) and _prose(lines[L - 1]):
-                notes.append(f"commented out a non-code line: {lines[L - 1].strip()[:60]!r}")
-                lines[L - 1] = "# " + lines[L - 1].strip()
-                continue
-            break
+        L = err[0]
+        if 1 <= L <= len(lines) and _prose(lines[L - 1]):
+            notes.append(f"commented out a non-code line: {lines[L - 1].strip()[:60]!r}")
+            lines[L - 1] = "# " + lines[L - 1].strip()
+            continue
+        break
     for k in range(1, min(8, len(lines)) + 1):  # đuôi bị cắt cụt (thiếu ngoặc đóng, dòng dở dang)
-        try:
-            ast.parse("\n".join(lines[:-k]))
+        if syntax_error("\n".join(lines[:-k])) is None:
             notes.append(f"dropped {k} unfinished line(s) at the end")
             return "\n".join(lines[:-k]), notes
-        except SyntaxError:
-            continue
     return text, []
 
 
-PLAIN_IMPORTS = [  # (mẫu dùng, mẫu đã import, dòng import)
-    (re.compile(r"\bbpy\."), re.compile(r"^\s*import\s+bpy\b|^\s*import\s+.*\bbpy\b", re.M), "import bpy"),
-    (re.compile(r"\bmath\."), re.compile(r"^\s*import\s+.*\bmath\b", re.M), "import math"),
-    (re.compile(r"\bbmesh\."), re.compile(r"^\s*import\s+.*\bbmesh\b", re.M), "import bmesh"),
-    (re.compile(r"\brandom\."), re.compile(r"^\s*import\s+.*\brandom\b", re.M), "import random"),
-    (re.compile(r"\b(Vector|Matrix|Euler|Quaternion)\s*\("),
-     re.compile(r"^\s*(from\s+mathutils\s+import|import\s+mathutils)", re.M),
-     "from mathutils import Vector, Matrix, Euler, Quaternion"),
-]
-
-
 def ensure_import(setup: str, bodies: list) -> tuple:
-    """Thêm import còn thiếu vào phần mở đầu: `from t2a_lib import *` khi gọi hàm t2a_lib; `import bpy/math/bmesh/
-    random` và mathutils khi dùng mà chưa import ở đâu. Trả về (setup, [dòng đã thêm])."""
-    added = []
-    allc = "\n".join([setup] + list(bodies))
-    if "t2a_lib" not in allc:
-        names = ("box", "wedge", "cylinder", "cone", "sphere", "torus", "capsule", "tube", "lathe", "extrude", "get",
-                 "array", "ring", "mirror", "cut", "paint")
-        pat = re.compile(r"(?<![.\w])(" + "|".join(names) + r")\s*\(")
-        defined = set(re.findall(r"^\s*def\s+(\w+)", allc, re.M))
-        if any(m.group(1) not in defined for b in bodies for m in pat.finditer(b)):
-            added.append("from t2a_lib import *")
-    for use, imp, line in PLAIN_IMPORTS:
-        if use.search(allc) and not imp.search(allc):
-            added.append(line)
-    if not added:
-        return setup, []
-    return ("\n".join(added) + "\n" + setup).rstrip("\n"), added
+    """Forma không có import: giữ nguyên."""
+    return setup, []

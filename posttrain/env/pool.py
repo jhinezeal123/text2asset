@@ -1,29 +1,27 @@
-"""Pool tiến trình Blender sống lâu (Linux + Windows) chạy job của harness.py song song.
+"""Pool tiến trình Python chạy job của env/harness.py (Forma + raster numpy) song song.
 
-    pool = BlenderPool(blender="/content/blender/blender", workers=8)
+    pool = HarnessPool(workers=8)
     results = pool.run([{"key": "a", "kind": "code", "code": "...", "render": True}, ...])
     pool.close()
 
-- Mỗi job có thể truyền "code" (chuỗi) thay cho "code_path"; pool ghi ra file tạm.
+- Job có thể truyền "code" (chuỗi Forma); pool ghi bản sao ra <out_dir>/program.forma để tra lại.
 - "out_dir" mặc định: <work_dir>/<key> (giữ lại cho reward đọc ảnh/điểm; caller tự dọn).
-- Timeout do supervisor đảm bảo (giết tiến trình) — chạy được cả trên Windows (không có SIGALRM).
-- Tiến trình giữ sống giữa các lần run() (dùng cho vòng RL), tự respawn khi crash/timeout/quá RAM.
+- Timeout: fuel của wasm (tất định) + hạn chót của supervisor; tiến trình chết → dựng pool mới, job báo WORKER_CRASH.
+- BlenderPool là tên cũ (giữ để các chỗ gọi cũ chạy được); tham số blender/threads/lib_dir bị bỏ qua.
 """
 from __future__ import annotations
 
+import concurrent.futures as cf
 import hashlib
 import json
+import multiprocessing as mp
 import os
-import queue
 import shutil
-import subprocess
 import tempfile
 import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-HARNESS = os.path.join(HERE, "harness.py")
-LIB_DIR = os.path.abspath(os.path.join(HERE, "..", "lib"))
 
 
 def code_key(code: str, **opts) -> str:
@@ -32,177 +30,134 @@ def code_key(code: str, **opts) -> str:
     return h.hexdigest()[:20]
 
 
-class _Proc:
-    """Một tiến trình Blender worker + luồng đọc stdout vào queue (thay cho select, chạy được trên Windows)."""
-
-    def __init__(self, cmd: list[str], startup_timeout: float):
-        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                  text=True, encoding="utf-8", errors="replace", bufsize=1, creationflags=flags)
-        self.q: queue.Queue = queue.Queue()
-        self.jobs = 0
-        threading.Thread(target=self._reader, daemon=True).start()
-        t0 = time.time()
-        while time.time() - t0 < startup_timeout:
-            try:
-                line = self.q.get(timeout=1.0)
-            except queue.Empty:
-                if self.p.poll() is not None:
-                    break
-                continue
-            if line is None:
-                break
-            if line.strip() == "@@READY@@":
-                return
-        self.kill()
-        raise RuntimeError("Blender worker không khởi động được")
-
-    def _reader(self):
-        try:
-            for line in self.p.stdout:
-                self.q.put(line)
-        except Exception:
-            pass
-        self.q.put(None)
-
-    def ask(self, job: dict, timeout: float):
-        """Gửi job, chờ @@RESULT@@. Trả về dict hoặc None nếu chết/timeout."""
-        try:
-            self.p.stdin.write(json.dumps(job, ensure_ascii=False) + "\n")
-            self.p.stdin.flush()
-        except Exception:
-            return None
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                line = self.q.get(timeout=min(1.0, max(0.05, deadline - time.time())))
-            except queue.Empty:
-                if self.p.poll() is not None:
-                    return None
-                continue
-            if line is None:
-                return None
-            if line.startswith("@@RESULT@@"):
-                return json.loads(line[len("@@RESULT@@"):])
-        return None
-
-    def alive(self):
-        return self.p.poll() is None
-
-    def kill(self):
-        try:
-            self.p.kill()
-            self.p.wait(timeout=5)
-        except Exception:
-            pass
-
-    def quit(self):
-        try:
-            if self.alive():
-                self.p.stdin.write("__QUIT__\n")
-                self.p.stdin.flush()
-                self.p.wait(timeout=5)
-        except Exception:
-            self.kill()
+def _init():
+    import sys
+    sys.path.insert(0, os.path.join(HERE, ".."))
+    from env.forma import _module
+    _module()          # biên dịch wasm một lần mỗi tiến trình
 
 
-class BlenderPool:
-    def __init__(self, blender: str, workers: int = 4, threads: int = 1, work_dir: str | None = None,
-                 lib_dir: str = LIB_DIR, max_jobs_per_worker: int = 40, max_rss_mb: int = 3500,
-                 default_timeout: float = 60.0, startup_timeout: float = 90.0, log=print):
-        self.blender = shutil.which(blender) or os.path.abspath(blender)
-        self.workers, self.threads = workers, threads
+def _work(job):
+    from env.harness import run_job
+    try:
+        return run_job(job)
+    except BaseException as e:  # lỗi của chính harness
+        return {"key": job.get("key"), "ok": False, "error": f"HARNESS_FATAL {type(e).__name__}: {e}"[:800]}
+
+
+class HarnessPool:
+    def __init__(self, blender: str | None = None, workers: int = 4, threads: int = 1, work_dir: str | None = None,
+                 lib_dir: str | None = None, max_jobs_per_worker: int = 200, max_rss_mb: int = 3500,
+                 default_timeout: float = 20.0, startup_timeout: float = 90.0, log=print):
+        self.workers = max(1, int(workers))
+        for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):   # tiến trình con kế thừa
+            os.environ.setdefault(k, str(max(1, int(threads))))
         self.work_dir = work_dir or os.path.join(tempfile.gettempdir(), "t2a_pool")
         os.makedirs(self.work_dir, exist_ok=True)
-        self.lib_dir, self.max_jobs, self.max_rss = lib_dir, max_jobs_per_worker, max_rss_mb
-        self.default_timeout, self.startup_timeout, self.log = default_timeout, startup_timeout, log
-        self._slots: list[_Proc | None] = [None] * workers
+        self.max_jobs = max_jobs_per_worker
+        self.default_timeout, self.log = default_timeout, log
+        self._ex = None
+        self._served = 0
         self._lock = threading.Lock()
 
-    def _cmd(self):
-        return [self.blender, "-b", "--factory-startup", "--python-exit-code", "1", "--python", HARNESS, "--",
-                "--worker", "--max-jobs", str(self.max_jobs), "--max-rss-mb", str(self.max_rss)]
+    def _executor(self):
+        # Không dùng max_tasks_per_child: trên Python 3.12 pool có thể treo khi thay worker (đã gặp: tiến trình chính
+        # chờ mãi, không còn worker). Thay vào đó tự dựng lại pool giữa các lô khi đã chạy đủ max_jobs/worker.
+        if self._ex is not None and self._served >= self.max_jobs * self.workers:
+            self._reset()
+        if self._ex is None:
+            ctx = mp.get_context("spawn")
+            self._ex = cf.ProcessPoolExecutor(self.workers, mp_context=ctx, initializer=_init)
+            self._served = 0
+        return self._ex
 
     def _prep(self, job: dict) -> dict:
         j = dict(job)
         j.setdefault("out_dir", os.path.join(self.work_dir, _safe(j["key"])))
+        os.makedirs(j["out_dir"], exist_ok=True)
         if "code" in j:
-            os.makedirs(j["out_dir"], exist_ok=True)
-            cp = os.path.join(j["out_dir"], "program.py")
-            with open(cp, "w", encoding="utf-8", errors="replace") as f:
-                f.write(j.pop("code"))
-            j["code_path"] = cp
-        j.setdefault("lib_dir", self.lib_dir)
-        j.setdefault("threads", self.threads)
+            with open(os.path.join(j["out_dir"], "program.forma"), "w", encoding="utf-8", errors="replace") as f:
+                f.write(j["code"])
         j.setdefault("timeout", self.default_timeout)
         return j
 
     def run(self, jobs: list[dict], on_result=None, label: str = "pool") -> dict[str, dict]:
-        todo: queue.Queue = queue.Queue()
-        for j in jobs:
-            todo.put(self._prep(j))
+        todo = [self._prep(j) for j in jobs]
         results: dict[str, dict] = {}
-        n, t0 = len(jobs), time.time()
-
-        def work(slot: int):
-            while True:
-                try:
-                    job = todo.get_nowait()
-                except queue.Empty:
-                    return
-                res = None
-                for attempt in range(2):
-                    proc = self._slots[slot]
-                    if proc is None or not proc.alive():
-                        try:
-                            proc = _Proc(self._cmd(), self.startup_timeout)
-                        except Exception as e:
-                            res = {"key": job["key"], "ok": False, "error": f"SPAWN_FAILED: {e}"}
-                            break
-                        self._slots[slot] = proc
-                    reused = proc.jobs > 0
-                    t_job = time.time()
-                    res = proc.ask(job, float(job["timeout"]) + 30.0)  # + thời gian render
-                    proc.jobs += 1
-                    if res is not None:
-                        if res.get("worker_exit"):
-                            proc.quit()
-                            self._slots[slot] = None
-                        break
-                    proc.kill()
-                    self._slots[slot] = None
-                    timed_out = time.time() - t_job >= float(job["timeout"])
-                    res = {"key": job["key"], "ok": False, "error": "TIMEOUT" if timed_out else "WORKER_CRASH"}
-                    # worker đã chạy job khác trước đó có thể chết vì trạng thái cũ → thử lại 1 lần trên tiến trình mới
-                    if attempt == 0 and reused and not timed_out:
-                        continue
-                    break
-                res["out_dir"] = job["out_dir"]
-                with self._lock:
-                    results[job["key"]] = res
+        n, t0 = len(todo), time.time()
+        if self.workers == 1:      # chạy tại chỗ (debug, test)
+            from env.harness import run_job
+            for j in todo:
+                res = run_job(j)
+                res["out_dir"] = j["out_dir"]
+                results[j["key"]] = res
                 if on_result:
-                    on_result(job, res)
-
-        threads = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(self.workers)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
+                    on_result(j, res)
+        else:
+            pending = list(todo)
+            while pending:
+                ex = self._executor()
+                futs = {ex.submit(_work, j): j for j in pending}
+                self._served += len(pending)
+                pending = []
+                tmax = max(float(j["timeout"]) for j in futs.values())
+                deadline = (len(futs) // self.workers + 2) * (tmax * 1.5 + 30)   # hàng đợi + biên an toàn
+                left = set(futs)
+                try:
+                    for fu in cf.as_completed(futs, timeout=deadline):
+                        left.discard(fu)
+                        j = futs[fu]
+                        try:
+                            res = fu.result()
+                        except cf.process.BrokenProcessPool:
+                            res = {"key": j["key"], "ok": False, "error": "WORKER_CRASH"}
+                            self._reset()
+                        except Exception as e:
+                            res = {"key": j["key"], "ok": False, "error": f"POOL {type(e).__name__}: {e}"[:500]}
+                        self._put(results, j, res, on_result)
+                except cf.TimeoutError:          # worker treo: báo TIMEOUT cho phần còn lại, dựng pool mới
+                    self.log(f"[{label}] pool quá hạn {deadline:.0f}s, {len(left)} job chưa xong → dựng lại pool")
+                    for fu in left:
+                        self._put(results, futs[fu], {"key": futs[fu]["key"], "ok": False, "error": "TIMEOUT"},
+                                  on_result)
+                    self._reset(kill=True)
         ok = sum(bool(r.get("ok")) for r in results.values())
         self.log(f"[{label}] {ok}/{n} ok trong {time.time() - t0:.1f}s")
         return results
 
+    def _put(self, results, j, res, on_result):
+        res["out_dir"] = j["out_dir"]
+        with self._lock:
+            results[j["key"]] = res
+        if on_result:
+            on_result(j, res)
+
+    def _reset(self, kill: bool = False):
+        if self._ex is not None:
+            procs = list((getattr(self._ex, "_processes", None) or {}).values())
+            try:
+                self._ex.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            if kill:
+                for p in procs:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+            self._ex = None
+
     def close(self):
-        for i, p in enumerate(self._slots):
-            if p is not None:
-                p.quit()
-            self._slots[i] = None
+        self._reset()
 
     def __enter__(self):
         return self
 
     def __exit__(self, *a):
         self.close()
+
+
+BlenderPool = HarnessPool
 
 
 def _safe(key: str) -> str:

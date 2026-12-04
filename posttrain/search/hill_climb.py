@@ -9,7 +9,7 @@ cha + điểm từng thành phần + lỗi → xin chương trình sửa toàn b
   edits.jsonl  {"id","parent","child","r_parent","r_child","feedback"} → cặp sửa lỗi (KTO/DPO, hoặc SFT "sửa theo render")
 
 python search/hill_climb.py --api http://localhost:8000/v1 --model Qwen/Qwen3.8-27B --tasks data/targets/tasks.jsonl \
-    --system-prompt image_to_3d_system_prompt.txt --blender B --out runs/hc1 --with-lib --init 8 --iters 6 --children 4
+    --system-prompt sft/prompts/image_to_forma_system_prompt.txt --out runs/hc1 --with-lib --init 8 --iters 6 --children 4
 """
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 from algo.prompting import build_user_prompt, clean_code, load_images, system_prompt  # noqa: E402
 from algo.rewarder import Rewarder  # noqa: E402
-from env.pool import BlenderPool  # noqa: E402
+from env.pool import HarnessPool  # noqa: E402
 from env.reward import RewardConfig  # noqa: E402
 
 FEEDBACK = """Your previous program (below) was executed and rendered from the same 4 camera angles as the reference.
@@ -81,7 +81,7 @@ class Client:
 def base_messages(sys_text, task, ref_imgs):
     names = [os.path.basename(p) for p in task["images"]]
     content = [{"type": "image_url", "image_url": {"url": _b64(im)}} for im in ref_imgs]
-    content.append({"type": "text", "text": build_user_prompt(names)})
+    content.append({"type": "text", "text": build_user_prompt(names, "forma")})
     return [{"role": "system", "content": sys_text}, {"role": "user", "content": content}]
 
 
@@ -149,7 +149,7 @@ def main():
     ap.add_argument("--api-key-env", default="", help="tên biến môi trường chứa API key (không truyền key trực tiếp)")
     ap.add_argument("--tasks", nargs="+", required=True)
     ap.add_argument("--system-prompt", required=True)
-    ap.add_argument("--blender", required=True)
+    ap.add_argument("--blender", default=None, help="bỏ qua (lõi Forma không cần Blender)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--with-lib", action="store_true")
     ap.add_argument("--init", type=int, default=8)
@@ -178,7 +178,7 @@ def main():
     client = Client(a.api, a.model, os.environ.get(a.api_key_env, "EMPTY") if a.api_key_env else "EMPTY",
                     a.temperature, a.max_tokens)
     rng = random.Random(a.seed)
-    with BlenderPool(a.blender, workers=a.workers, work_dir=os.path.join(a.out, "render")) as pool, \
+    with HarnessPool(workers=a.workers, work_dir=os.path.join(a.out, "render")) as pool, \
             open(bp, "a", encoding="utf-8") as fb, open(os.path.join(a.out, "edits.jsonl"), "a", encoding="utf-8") as fe:
         rw = Rewarder(pool, RewardConfig(), os.path.join(a.out, "render"), res=a.res)
         for t in tasks:

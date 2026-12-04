@@ -3,7 +3,7 @@
 Vòng lặp (xem run.py):
     obs = s.observe()                          # ảnh + văn bản cho model
     code = s.prepare(model_output)             # áp lệnh sửa + sửa máy móc → mã cần chấm (None = không cần chấm)
-    ev = evaluate(rewarder, [(s.task, code)])  # chấm theo lô, nhiều phiên dùng chung một BlenderPool
+    ev = evaluate(rewarder, [(s.task, code)])  # chấm theo lô, nhiều phiên dùng chung một HarnessPool
     s.commit(ev[0], finish=False)
     job = s.auto_job(auto_cfg)                 # bước tự động (auto.py): tam giác → khớp số → khớp màu
     s.adopt_auto(drive(...)[...])
@@ -37,9 +37,10 @@ STAGE_TEXT = {
 
 START = """Build the object shown in the reference images.
 Images: {img_note}.
-Write the COMPLETE program now. Start with `from t2a_lib import *`, then split it into parts: before each component
-put a line `# @part <name>` (body, roof, wheels, handle, ...); one word per name, use underscores. Later turns will
-show you renders of your program and you will fix it part by part, so make every component its own part.
+Write the COMPLETE Forma program now, split into parts: before each component put a line `# @part <name>` (body,
+roof, wheels, handle, ...); one word per name, use underscores. A part's result is the last variable assigned in it;
+the harness unions all parts into the model (do not write the final union yourself). Later turns will show you
+renders of your program and you will fix it part by part, so make every component its own part.
 Keep it short: no comments that restate the code, no helper code you do not use.
 After every turn the harness automatically tunes the numbers of the parts you wrote and fits all colors against the
 reference, so rough numbers are fine: spend your effort on the right parts, shapes and proportions."""
@@ -54,7 +55,7 @@ wrong arrangement), not small offsets."""
 # đúng một bộ phận, hoặc sửa/xoá một bộ phận sai, hoặc kết thúc.
 START_ONE = """Build the object shown in the reference images, ONE PART PER TURN.
 Images: {img_note}.
-This turn: write `from t2a_lib import *`, then `# @part <name>` and the code of the FIRST part only: the part the
+This turn: write `# @part <name>` and the Forma code of the FIRST part only: the part the
 rest is built from (main body, walls, trunk, base, or the bottom piece the others stack on). One word per name,
 underscores allowed. In each later turn you will see renders of your program and add the next part.
 Rough numbers are fine: after every turn the harness tunes the numbers of the part you wrote and fits colors."""
@@ -174,14 +175,16 @@ class Session:
                      + f"triangles {s.get('tris') or 0:,}/{self.cfg.tri_budget:,}")
             if (s.get("tris") or 0) > self.cfg.tri_budget:
                 L.append("Over the triangle budget: use fewer sides/segments or fewer copies.")
-            mif = res.get("main_island_frac")
-            if mif is not None and mif < 0.97:
-                L.append(f"Floating pieces: {100 * (1 - mif):.0f}% of the surface does not touch the main body "
+            nf = res.get("floating_parts") or 0
+            if nf and (s.get("pen_islands") or 0) > 0:      # mục tiêu cũng có mảnh rời thì không phạt / không nhắc
+                big, tiny = res.get("floating_macro") or 0, res.get("floating_micro") or 0
+                kinds = ", ".join(x for x in (f"{big} large" if big else "", f"{tiny} tiny" if tiny else "") if x)
+                L.append(f"Floating pieces: {nf} piece(s) ({kinds}) do not touch the main body "
                          "(penalized; make parts overlap slightly).")
-            libw = sorted({ln.strip()[len("t2a_lib: "):] for ln in str(res.get("stdout_tail") or "").splitlines()
-                           if ln.strip().startswith("t2a_lib:")})
-            if libw:
-                L.append("Library notes (auto-corrected, write it this way next time): " + "; ".join(libw[:6]))
+            fw = list(dict.fromkeys(str(w) for w in ((res.get("forma") or {}).get("warnings") or [])
+                                    if "__model" not in str(w)))
+            if fw:
+                L.append("Forma warnings: " + "; ".join(fw[:6]))
             rep = self.cur_ev.get("report")
             if rep:
                 L.append(format_report(rep, self.stage))
@@ -193,7 +196,7 @@ class Session:
             L += self.notes
             self.notes = []
         rules = EDIT_ONE if self.cfg.mode == "one_part" else EDIT_RULES
-        L += ["", "Current program:", "```python", self.cur.to_code().rstrip(), "```", "", rules]
+        L += ["", "Current program:", "```forma", self.cur.to_code().rstrip(), "```", "", rules]
         return {"text": "\n".join(L), "images": images, "turn": self.turn, "stage": self.stage, "done": self.done}
 
     # ------------------------------------------------------------------ hành động

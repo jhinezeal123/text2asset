@@ -7,7 +7,7 @@ Lệnh con hiện có:
   variants   Tạo lại biến thể nền từ target đã render (không cần Blender): --root <out>
   probe      Kiểm tra ảnh render gốc của 3DCodeData trên HF có kênh alpha không (quyết định: tải lại hay render lại).
 
-python sft/build_eval.py bgrobust --blender B --out out/bg_eval --n 60
+python sft/build_eval.py bgrobust --out out/bg_eval --n 60
 python sft/build_eval.py probe --out out/bg_eval --k 8
 
 Đầu ra (mọi đường dẫn trong jsonl là TƯƠNG ĐỐI với --out để mang sang máy khác):
@@ -128,7 +128,7 @@ def contact_sheet(rows: list[tuple[str, dict]], out_root: str, path: str, cell=1
 
 
 def cmd_bgrobust(a):
-    from env.pool import BlenderPool
+    from env.pool import HarnessPool
     from env.targets import build
 
     out = os.path.abspath(a.out)
@@ -142,8 +142,8 @@ def cmd_bgrobust(a):
             f.write(json.dumps(c, ensure_ascii=False) + "\n")
 
     t0 = time.time()
-    with BlenderPool(a.blender, workers=a.workers, threads=a.threads, work_dir=os.path.join(out, "_work")) as pool:
-        tasks = build(pool, cands, os.path.join(out, "targets"), a.res, a.samples, a.points, a.min_island_frac)
+    with HarnessPool(workers=a.workers, threads=a.threads, work_dir=os.path.join(out, "_work")) as pool:
+        tasks = build(pool, cands, os.path.join(out, "targets"), a.res, a.samples, a.points, a.max_floating)
     log(f"render target: {len(tasks)}/{len(cands)} OK trong {time.time() - t0:.0f}s")
     make_variants(out, cands, a.n, a.per_cat, extra_meta={"res": a.res, "samples": a.samples, "seed": a.seed,
                                                            "render_ok": f"{len(tasks)}/{len(cands)}",
@@ -241,7 +241,7 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("bgrobust")
-    b.add_argument("--blender", required=True)
+    b.add_argument("--blender", default=None, help="bỏ qua (lõi Forma không cần Blender)")
     b.add_argument("--out", required=True)
     b.add_argument("--parquet", default="", help="train.parquet 3DCodeData có sẵn (mặc định tải từ HF)")
     b.add_argument("--n", type=int, default=60)
@@ -249,7 +249,7 @@ def main():
     b.add_argument("--res", type=int, default=448, help="= kích thước ảnh ref lúc SFT")
     b.add_argument("--samples", type=int, default=16)
     b.add_argument("--points", type=int, default=8192)
-    b.add_argument("--min-island-frac", type=float, default=0.0)
+    b.add_argument("--max-floating", type=int, default=None)
     b.add_argument("--workers", type=int, default=4)
     b.add_argument("--threads", type=int, default=1)
     b.add_argument("--seed", type=int, default=0)

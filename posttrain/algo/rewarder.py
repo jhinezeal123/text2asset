@@ -1,4 +1,4 @@
-"""Chấm điểm hàng loạt completion: code → BlenderPool (sandbox) → Scorer so với target. Có cache theo hash code."""
+"""Chấm điểm hàng loạt completion: code Forma → HarnessPool → Scorer so với target. Có cache theo hash code."""
 from __future__ import annotations
 
 import os
@@ -6,12 +6,12 @@ import shutil
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from env.pool import BlenderPool, code_key  # noqa: E402
+from env.pool import HarnessPool, code_key  # noqa: E402
 from env.reward import STD_AZ, RewardConfig, Scorer  # noqa: E402
 
 
 class Rewarder:
-    def __init__(self, pool: BlenderPool, cfg: RewardConfig, work_dir: str, device: str = "cpu", res: int = 256,
+    def __init__(self, pool: HarnessPool, cfg: RewardConfig, work_dir: str, device: str = "cpu", res: int = 256,
                  samples: int = 8, timeout: int = 90, shading: str = "both", cache_size: int = 20000,
                  maps: bool = True):
         self.pool, self.scorer = pool, Scorer(cfg, device)
@@ -54,7 +54,7 @@ class Rewarder:
             except Exception as e:  # ảnh thiếu/hỏng → coi như thất bại render
                 s = {"total": self.cfg.fail, "error": f"SCORE_ERROR {type(e).__name__}: {e}"}
             d = {**s, "ok": bool(r.get("ok")), "error": r.get("error") or s.get("error"), "tris": r.get("tris"),
-                 "n_islands": r.get("n_islands"), "traceback": (r.get("traceback") or "")[-800:],
+                 "n_islands": r.get("n_islands"), "floating_parts": r.get("floating_parts"), "traceback": (r.get("traceback") or "")[-800:],
                  "error_part": r.get("error_part")}
             for i, ck in lst:
                 out[i] = dict(d)

@@ -98,8 +98,8 @@ def test_prompt_uses_sft_view_names():
 def test_kaggle_payload_contains_code():
     data = base64.b64decode(kaggle_job.payload({"gen.jsonl": b"{}\n"}))
     names = tarfile.open(fileobj=io.BytesIO(data)).getnames()
-    for need in ("setup_blender.sh", "sft/build_eval.py", "sft/eval_bg.py", "sft/bg_aug.py", "sft/heldout_v2.json",
-                 "sft/prompts/image_to_3d_system_prompt.txt", "env/harness.py", "env/pool.py", "algo/rewarder.py",
-                 "lib/creature_lib.py", "gen.jsonl"):
+    for need in ("compile/driver.py", "env/forma.py", "env/hullyeah.py", "env/raster.py", "sft/build_eval.py", "sft/eval_bg.py",
+                 "sft/bg_aug.py", "sft/heldout_v2.json", "sft/prompts/image_to_forma_system_prompt.txt",
+                 "env/harness.py", "env/pool.py", "algo/rewarder.py", "lib/t2a_lib.py", "gen.jsonl"):
         assert need in names, need
-    assert not any("__pycache__" in n for n in names)
+    assert not any("__pycache__" in n or "/datasets/" in n or n.endswith(".wasm") for n in names)

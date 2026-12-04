@@ -18,7 +18,7 @@ Theo bộ phận (nhờ ảnh partid của ứng viên):
     xoay ~20° trở lên, mặt của nó đổi chỗ trong ảnh và cặp pixel ghép sai mặt (thử Kabsch trên hộp xoay 25°: ra 2.5°).
 Đối xứng gương (trên điểm bề mặt): tham chiếu đối xứng qua mặt nào, chương trình có giữ không, bộ phận nào phá vỡ.
 
-Mã hoá ảnh (env/harness.py render_maps): normal_AAA.png rgb = (n_cam + 1)/2 (phải, lên, về camera), alpha = mask;
+Mã hoá ảnh (env/raster.py render_view): normal_AAA.png rgb = (n_cam + 1)/2 (phải, lên, về camera), alpha = mask;
 depth_AAA.png xám 16-bit t = (z_view − d)/(2·extent) + 0.5, nền 0 → z tương đối tâm hộp bao, đơn vị = extent.
 """
 from __future__ import annotations
@@ -35,7 +35,7 @@ NRM_FULL_DEG = 45.0
 
 # ---------------------------------------------------------------------------------------------- đọc
 def cam_basis(az: float, el: float = 25.0):
-    """(right, up, back) thế giới của camera ở (az, el) — giống harness.cam_basis."""
+    """(right, up, back) thế giới của camera ở (az, el) — giống raster.cam_basis."""
     a, e = math.radians(az), math.radians(el)
     back = np.array([math.cos(e) * math.cos(a), math.cos(e) * math.sin(a), math.sin(e)])
     r = np.cross(-back, [0.0, 0.0, 1.0])

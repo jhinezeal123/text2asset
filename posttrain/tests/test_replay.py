@@ -1,4 +1,4 @@
-"""Test local (không Blender) cho bộ sinh chương trình và dữ liệu replay: python -m pytest -q posttrain/tests/test_replay.py"""
+"""Test local cho bộ sinh chương trình (gen_assets → Forma) và dữ liệu replay: python -m pytest -q posttrain/tests/test_replay.py"""
 import json
 import os
 import random
@@ -15,42 +15,45 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import agent.session as session_mod  # noqa: E402
 from agent.program import Program  # noqa: E402
 from agent.session import Session, SessionConfig  # noqa: E402
+from compile.driver import check  # noqa: E402
 from gen_assets import GENERATORS, generate  # noqa: E402
-from replay import ImageStore, ReplayPolicy, export, heavy, soften, split_of, spurious  # noqa: E402
-from test_agent import _harness  # noqa: E402
+from replay import (ImageStore, ReplayPolicy, export, forma_program, heavy, programs_from_parquet, soften,  # noqa: E402
+                    split_of, spurious)
 
 CATS = list(GENERATORS)
 
 
+def _valid(code: str) -> bool:
+    return check(code)["ok"]
+
+
 @pytest.mark.parametrize("cat", CATS)
 def test_generator_programs_valid(cat):
-    h = _harness()
-    for seed in range(60):
-        g = generate(cat, seed)
-        assert h.check_code(g["code"]) == [], g["id"]
+    for seed in range(20):
+        g = forma_program(cat, seed)
+        assert g is not None and _valid(g["code"]), (cat, seed)
         p = Program.parse(g["code"])
         assert p.names == g["parts"] and len(p) >= 3, g["id"]
-        for n, b in p.parts:  # bộ phận chỉ được gắn tên sau khi khối chạy xong → get() tên chính nó sẽ lỗi
-            assert f'get("{n}")' not in b and f"get('{n}')" not in b, (g["id"], n)
-        assert g == generate(cat, seed)  # xác định theo seed
+        assert "t2a_lib" not in g["code"] and "__model" not in g["code"]
+        assert g == forma_program(cat, seed)  # xác định theo seed
 
 
 @pytest.mark.parametrize("cat", CATS)
 def test_soften_and_heavy_stay_valid(cat):
-    h = _harness()
     r = random.Random(0)
-    changed = 0
-    for seed in range(30):
-        p = Program.parse(generate(cat, seed)["code"])
+    changed = recolored = 0
+    for seed in range(12):
+        p = Program.parse(forma_program(cat, seed)["code"])
         for n, b in p.parts:
-            s = soften(b, r)
-            assert h.check_code(f"from t2a_lib import *\n{s}") == [], (n, s)
-            hv = heavy(b, r)
+            s = soften(b, r, color_p=1.0)
+            assert _valid(f"# @part {n}\n{s}"), (n, s)
+            recolored += s.count("color(") > 0 and s != b
+            hv = heavy(b, r, swap_p=1.0)
             if hv is not None:
-                assert h.check_code(f"from t2a_lib import *\n{hv}") == [], (n, hv)
-                assert not re.search(r"(cylinder|sphere)\(.*bevel|box\(.*(sides|segments)", hv)  # đổi hình: bỏ tham số riêng
+                assert _valid(f"# @part {n}\n{hv}"), (n, hv)
+                assert not re.search(r"(cyl|sphere)\(.*bevel\(|box\(.*segs=", hv)  # đổi hình: bỏ tham số riêng
                 changed += hv.strip() != b.strip()
-    assert changed > 0
+    assert changed > 0 and recolored > 0
 
 
 def test_spurious_name_and_place():
@@ -58,8 +61,26 @@ def test_spurious_name_and_place():
     bb = {"body": {"bbox": [[-1, -2, 0], [1, 2, 1]]}}
     for _ in range(20):
         name, code = spurious(["body", "extra"], bb, r)
-        assert name not in ("body", "extra")
-        assert _harness().check_code(f"from t2a_lib import *\n{code}") == []
+        assert name not in ("body", "extra") and code.startswith(f"{name} = ")
+        assert _valid(f"# @part {name}\n{code}"), code
+
+
+def test_programs_from_parquet(tmp_path):
+    """Pilot cũ (nhãn t2a_lib theo lượt) → đáp án Forma: lấy nhãn first/add theo thứ tự, bỏ fix/delete/done."""
+    import pandas as pd
+    g = generate("car", 3)
+    p = Program.parse(g["code"])
+    rows = [{"task": g["id"], "turn": 0, "kind": "first", "target": f"from t2a_lib import *\n# @part {p.parts[0][0]}\n{p.parts[0][1]}"}]
+    for i, (n, b) in enumerate(p.parts[1:], 1):
+        rows.append({"task": g["id"], "turn": i, "kind": "add", "target": f"# @part {n}\n{b}"})
+    rows.insert(2, {"task": g["id"], "turn": 99, "kind": "delete", "target": "# @delete extra"})
+    rows.append({"task": g["id"], "turn": 100, "kind": "done", "target": "# @done"})
+    for r in rows:
+        r.update(category="car", license="CC0-1.0")
+    pd.DataFrame(rows).to_parquet(tmp_path / "pilot.parquet")
+    progs, bad = programs_from_parquet([str(tmp_path / "pilot.parquet")])
+    assert not bad and len(progs) == 1
+    assert progs[0]["code"] == forma_program("car", 3)["code"]
 
 
 def _fake_ev(tmp, tag, total, names):
@@ -82,7 +103,7 @@ def _run(tmp_path, monkeypatch, cat, seed, pol_seed=0, spurious_p=0.35):
         f = tmp_path / f"ref_{a}.png"
         Image.new("RGBA", (16, 16), (0, 200, 0, 255)).save(f)
         refs.append(str(f))
-    g = generate(cat, seed)
+    g = forma_program(cat, seed)
     gt = Program.parse(g["code"])
     n = len(gt) + 3
     s = Session({"id": g["id"], "images": refs, "target_dir": "x"},

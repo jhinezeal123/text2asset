@@ -34,6 +34,9 @@ EVAL_KINDS = ("black", "white", "grey", "gradient_shadow", "texture")
 def to_rgba(x) -> Image.Image:
     if isinstance(x, Image.Image):
         return x.convert("RGBA")
+    if isinstance(x, (bytes, bytearray, memoryview)):
+        with Image.open(io.BytesIO(x)) as im:
+            return im.convert("RGBA")
     with Image.open(x) as im:
         return im.convert("RGBA")
 

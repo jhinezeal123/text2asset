@@ -1,21 +1,23 @@
 # posttrain — môi trường & thuật toán post-training (thuần bpy)
 
-Mục tiêu: kiểm tra một VLM 4B (`tencent/Youtu-VL-4B-Instruct`, chuyển từ Qwen3.5-9B ngày 2026-12-02) có thể **chỉ bằng code Blender Python** dựng asset/creature/scene chi tiết
+Mục tiêu: kiểm tra một VLM 4B (`allenai/Molmo3-4B`, chuyển từ Youtu-VL-4B-Instruct ngày 2026-12-04) có thể **chỉ bằng code Blender Python** dựng asset/creature/scene chi tiết
 từ ảnh tham chiếu hay không. Không có mô hình 3D sinh hình nào được dùng lúc suy luận. Mesh ngoài (Objaverse…) chỉ làm
 **đáp án để chấm** lúc train. Thư mục này độc lập, không đụng `colab/phase0`, `tools`, `results`.
 
 ```
-env/harness.py     chạy TRONG Blender: sandbox (AST allowlist + builtins an toàn + timeout), thống kê hình học, render 4 góc chuẩn;
+env/harness.py     chạy chương trình Forma (env/forma.py, wasmtime), thống kê hình học, raster numpy 4 góc chuẩn;
                    chương trình chia khối "# @part <tên>" → chạy từng khối, gắn nhãn bộ phận, lỗi kèm error_part,
                    bbox từng bộ phận, ảnh ID bộ phận partid_*.png (job part_ids), bản đồ pháp tuyến/độ sâu
-                   normal_*.png + depth_*.png (job maps)
+                   normal_*.png + depth_*.png (job maps); kiểm tra lỗi hình học bằng Hullyeah
+env/hullyeah.py    hậu kỳ mesh Hullyeah (wasm MIT, wasmtime): audit (kín, thành phần, mảnh lơ lửng lớn/vụn, tự cắt),
+                   đọc mesh mục tiêu .glb/.obj/.stl (áp transform node glTF). Không dựng hình — Forma vẫn là lõi
 env/maps.py        (CPU) đọc/so normal + depth map theo góc: IoU, lệch đường viền px, góc lệch pháp tuyến, độ gồ ghề,
                    sai số độ sâu; theo bộ phận: lỗi pháp tuyến, độ dời ngang + phồng/lún suy từ độ sâu; đối xứng gương;
                    map sheet (ý tưởng gokayfem/image-to-sculpt)
 env/pool.py        BlenderPool: N tiến trình Blender bền, timeout/respawn, chạy được trên Windows & Linux
 env/reward.py      Scorer: IoU silhouette + DINOv2 + edge-F1 (chi tiết) + F-score@2%/5% + normal consistency + Chamfer
                    + nrm (pháp tuyến theo ảnh, khi target có maps),
-                   phạt tris>20K và vỡ mảnh; bất biến xoay/lật (tuỳ chọn)
+                   phạt tris>20K và mảnh lơ lửng (đếm từ Hullyeah); bất biến xoay/lật (tuỳ chọn)
 env/targets.py     dựng target từ code GT hoặc mesh (+license) → tasks.jsonl
 lib/creature_lib.py  thư viện thuần bpy cho creature (khung xương → thân kín, sừng/gai/vuốt/răng/cánh, displacement, vật liệu)
 lib/t2a_lib.py     thư viện low-poly kiểu Roblox: box/wedge/cylinder/cone/sphere/torus/lathe/extrude/capsule/tube,
@@ -31,10 +33,10 @@ agent/             vòng "nhìn rồi sửa từng bộ phận" (H-04):
   session.py       trạng thái một phiên: giai đoạn, hoàn tác khi lỗi, best, quan sát gửi model
   auto.py          bước TỰ ĐỘNG sau mỗi lượt: giảm tam giác → khớp hằng số (pattern search theo điểm render rẻ) → khớp màu
   params.py        đọc/ghi hằng số trong code, giảm sides/segments, viết lại màu, sửa lỗi cú pháp máy móc
-  run.py           chạy nhiều task đồng bộ theo lượt, chấm chung pool; policy hf (Youtu-VL batch GPU) | api (OpenAI-compatible) | oracle
+  run.py           chạy nhiều task đồng bộ theo lượt, chấm chung pool; policy hf (Molmo3-4B batch GPU) | api (OpenAI-compatible) | oracle
   prompts/system.txt  system prompt (tài liệu t2a_lib tự nối vào cuối)
 models/
-  youtu_vl.py      nạp & vá `tencent/Youtu-VL-4B-Instruct` cho train (bs>=1, chunked CE loss, tắt dense_logits, GC, đóng băng siglip2, stub pydensecrf)
+  molmo3.py        nạp & vá `allenai/Molmo3-4B` cho train (chunked CE loss, ln_f trước lm_head, GC, đóng băng vit/grounding, gộp system prompt + thêm <|im_end|>)
 data/random_creatures.py  sinh chương trình creature ngẫu nhiên → dữ liệu CÓ CẶP ảnh↔code không giới hạn
 algo/losses.py     GRPO / Dr.GRPO / DAPO / GSPO / CISPO, TIS, KL k3, OPD, VOPD, logprob theo khối
 algo/prompting.py  định dạng prompt khớp SFT (sft_gpu.py / eval_adapter.py)
@@ -45,37 +47,35 @@ search/hill_climb.py  tìm kiếm chương trình có phản hồi render (teach
 sft/bg_aug.py      đổi nền ảnh ref (v2 bị lệch nền đen): legacy_rgb / composite / augment_views / fixed_variant
 sft/build_eval.py  (CPU) dựng bộ eval: bgrobust = 60 object category giữ lại × 5 nền; probe = ảnh 3DCodeData có alpha?
 sft/eval_bg.py     gen (GPU, HF batched SDPA / vLLM) → score (CPU, harness+Scorer) → summary.md theo từng nền
-sft/sft_replay.py  SFT đa lượt cho Youtu-VL-4B trên dữ liệu replay (t2a_lib, nền ref ngẫu nhiên R-03)
-sft/run_sft_replay_colab.sh  script Colab GPU (pin transformers<=4.57.1, hỗ trợ SMOKE_ONLY=1 / DRY_RUN=1)
-sft/kaggle_job.py  đẩy giai đoạn CPU lên Kaggle CPU kernel (push/wait/fetch --stage build|score|pilot|harness)
-tests/             smoke_pool (sandbox), test_reward_invariance, test_losses (pytest), demo_creature,
-                   test_bg_aug / test_reward_res / test_reward_surface / test_eval_bg / test_agent / test_replay / test_youtu_vl / test_maps /
-                   test_plain_bpy (chạy local),
-                   smoke_agent (cần Blender), smoke_youtu_vl_gpu (cần GPU)
-setup_blender.sh   cài Blender 5.0.1 + scipy/trimesh/shapely/scikit-image cho Linux
+sft/sft_replay.py  SFT đa lượt cho Molmo3-4B trên dữ liệu replay (t2a_lib, nền ref ngẫu nhiên R-03)
+sft/run_sft_replay_colab.sh  script Colab GPU (transformers>=5.2, peft>=0.18.0, hỗ trợ SMOKE_ONLY=1 / DRY_RUN=1)
+sft/kaggle_job.py  đẩy giai đoạn CPU lên Kaggle CPU kernel (push/wait/fetch/upload --stage build|variants|score|pilot|forma_export)
+tests/             test_forma_core / test_agent / test_replay / test_maps / test_reward_invariance / test_reward_res /
+                   test_reward_surface / test_bg_aug / test_eval_bg / test_losses / test_molmo3 (chạy local, không cần Blender),
+                   demo_creature, smoke_molmo3_gpu (cần GPU)
 ```
 
 ## Cài đặt — CHỈ trên runtime (A100 / Colab / Kaggle), không tải gì về máy local
 ```bash
-BL=$(bash posttrain/setup_blender.sh /opt | tail -1)
-pip install "transformers>=4.56.0,<=4.57.1" "peft>=0.14.0,<0.18.0" accelerate bitsandbytes scipy pillow
-python -m pytest -q posttrain/tests/test_losses.py posttrain/tests/test_youtu_vl.py
-python posttrain/tests/smoke_pool.py --blender $BL           # sandbox 14/14
-python posttrain/tests/test_reward_invariance.py --blender $BL
+pip install wasmtime numba && python posttrain/env/forma.py --fetch   # lõi Forma (wasm GPL, tải lúc cài, không commit)
+python posttrain/env/hullyeah.py --fetch                             # Hullyeah: kiểm tra lỗi hình học, đọc .obj/.stl (wasm MIT)
+pip install "transformers>=5.2" "peft>=0.18.0" accelerate bitsandbytes scipy pillow torchvision
+python -m pytest -q posttrain/tests/test_losses.py posttrain/tests/test_molmo3.py
+python -m pytest -q posttrain/tests/test_forma_core.py posttrain/tests/test_agent.py posttrain/tests/test_reward_invariance.py
 ```
 
-## Quy trình đề xuất (ưu tiên Youtu-VL-4B-Instruct + vòng nhìn rồi sửa)
-1. **Smoke test model trên GPU** (`SMOKE_ONLY=1 bash posttrain/sft/run_sft_replay_colab.sh`): kiểm tra nạp `tencent/Youtu-VL-4B-Instruct`, vá `bs>=1`/GC/chunked-CE và giảm loss trên 8 bước.
+## Quy trình đề xuất (ưu tiên Molmo3-4B + vòng nhìn rồi sửa)
+1. **Smoke test model trên GPU** (`SMOKE_ONLY=1 bash posttrain/sft/run_sft_replay_colab.sh`): kiểm tra nạp `allenai/Molmo3-4B`, vá GC/chunked-CE/chat template và giảm loss trên 8 bước.
 2. **SFT đa lượt "mỗi lượt một bộ phận"**: sinh dữ liệu từ `data/replay.py` (hoặc `kaggle_job.py push --stage pilot --pilot-n 50 --wait`), train bằng `sft/sft_replay.py` (ghép nền ngẫu nhiên R-03 lúc train):
    ```bash
-   python posttrain/sft/sft_replay.py --data runs/pilot --model tencent/Youtu-VL-4B-Instruct --out runs/sft_youtu_replay
+   python posttrain/sft/sft_replay.py --data runs/pilot --model allenai/Molmo3-4B --out runs/sft_molmo3_replay
    ```
-3. **Đánh giá agent & tìm kiếm**: chạy `agent/run.py --policy hf --model tencent/Youtu-VL-4B-Instruct --adapter runs/sft_youtu_replay` với `--blender $BL`.
-4. **RL / Post-training (`train_rl.py`)**: dùng `--backend hf` (Youtu-VL chưa hỗ trợ native trên vLLM):
+3. **Đánh giá agent & tìm kiếm**: chạy `agent/run.py --policy hf --model allenai/Molmo3-4B --adapter runs/sft_molmo3_replay`.
+4. **RL / Post-training (`train_rl.py`)**: dùng `--backend hf` (vLLM chuẩn cần plugin `molmo3-vllm`):
    ```bash
-   python posttrain/train_rl.py --model tencent/Youtu-VL-4B-Instruct --sft-adapter runs/sft_youtu_replay \
+   python posttrain/train_rl.py --model allenai/Molmo3-4B --sft-adapter runs/sft_molmo3_replay \
      --system-prompt posttrain/sft/prompts/image_to_3d_system_prompt.txt --tasks data/targets/*/tasks.jsonl --eval-tasks data/eval/tasks.jsonl \
-     --blender $BL --out runs/r1 --backend hf --with-lib --phases rl:300 --loss cispo --adv drgrpo --group 8 --prompts 4 --max-new-tokens 2048
+     --out runs/r1 --backend hf --with-lib --phases rl:300 --loss cispo --adv drgrpo --group 8 --prompts 4 --max-new-tokens 2048
    ```
 
 ## Vòng nhìn rồi sửa từng bộ phận (agent/)
@@ -101,7 +101,7 @@ Model chỉ trả về các khối cần sửa nên mỗi lượt ngắn (tránh
 5. chỉ nhận kết quả khi điểm đầy đủ (có DINO) không giảm; nhận/hoàn tác/chuyển giai đoạn đều theo luật.
 `--no-auto` tắt bước 2–4 (để đo riêng năng lực của model).
 ```bash
-python posttrain/agent/run.py --tasks <tasks.jsonl> --blender $BL --out runs/a1 --policy hf --model tencent/Youtu-VL-4B-Instruct --adapter runs/sft_youtu_replay --turns 8 [--fit-evals 24 --fit-parts 3]
+python posttrain/agent/run.py --tasks <tasks.jsonl> --out runs/a1 --policy hf --model allenai/Molmo3-4B --adapter runs/sft_molmo3_replay --turns 8 [--fit-evals 24 --fit-parts 3]
 # một lượt rồi sửa: --init-from gen.jsonl (đầu ra một lượt của student); kiểm tra đường ống: --policy oracle --oracle gt.jsonl
 ```
 Đầu ra `trajectories.jsonl` (mỗi lượt: quan sát, đầu ra, điểm trước/sau, code) dùng cho SFT đa lượt / EFT / KTO.
@@ -125,8 +125,7 @@ nhiều bản đồ ở từng góc, không để một con số đại diện c
 * Giới hạn đã biết: 4 góc cùng cao độ 25° → độ sâu không tách được dời dọc Z với phồng/lún (dời dọc lấy từ bóng đổ);
   bộ phận chỉ thấy từ 2 góc chỉ cho độ dời theo hướng vuông góc phân giác. Không ước lượng góc xoay theo pixel
   (Kabsch trên hộp xoay 25° ghép sai mặt, ra 2.5°) — chỉ báo lỗi pháp tuyến; góc xoay để bước khớp số dò.
-* Test: `tests/test_maps.py` (cảnh cầu/hộp ray-cast bằng numpy, đáp án biết trước, chạy local);
-  `tests/smoke_agent.py` mục 2b kiểm tra render_maps trong Blender thật (cầu: trục/dấu/độ sâu; lập phương: mặt thấy được).
+* Test: `tests/test_maps.py` (cảnh cầu/hộp ray-cast bằng numpy, đáp án biết trước, chạy local).
 
 ## Lưới an toàn chống thiên vị t2a_lib (quyết định 2026-12-02)
 Giữ t2a_lib, nhưng không để model chỉ còn biết từ vựng của thư viện và quên bpy tổng quát:
@@ -141,7 +140,7 @@ Giữ t2a_lib, nhưng không để model chỉ còn biết từ vựng của th�
   từ `colab/phase0/prep_sft_v2.py`, mode=image) với system prompt gốc (`sft/prompts/image_to_3d_system_prompt.txt`),
   ảnh giữ nguyên; eval_gen báo `plain_prompt_lib_rate` / `plain_prompt_plain_rate` (prompt bpy thuần mà model trả
   t2a_lib là dấu hiệu thiên vị).
-* Test: `tests/test_plain_bpy.py`, `tests/test_replay.py::test_load_mix_rows`.
+* Test: `tests/test_replay.py::test_load_mix_rows`.
 
 ## Dữ liệu "mỗi lượt một bộ phận" (data/)
 `data/gen_assets.py` sinh chương trình t2a_lib đã chia `# @part` cho 5 loại vật (car, house, tree, chest, sword), có
@@ -152,7 +151,7 @@ một lượt hỏng (bộ phận lệch nặng/đổi hình hoặc bộ phận 
 "Turn k/N" không lộ số bộ phận.
 ```bash
 python -I -X utf8 posttrain/sft/kaggle_job.py push --stage pilot --pilot-n 50 --wait   # Kaggle CPU; dữ liệu đầy đủ trong pilot_data.tar
-python posttrain/data/replay.py --blender $BL --out runs/pilot --n-per-cat 50          # chạy trực tiếp trên runtime
+python posttrain/data/replay.py --out runs/pilot --n-per-cat 50          # chạy trực tiếp trên runtime
 ```
 Đầu ra: `dataset.jsonl` (obs_text, images webp có alpha, target, kind first/add/fix/delete/done, split theo chương trình),
 `system.txt`, `gallery_<loại>.png`, `sheet_<id>.png`, `summary.md` (số lượng, thời gian mỗi mẫu, ước lượng token).
@@ -164,4 +163,3 @@ python posttrain/data/replay.py --blender $BL --out runs/pilot --n-per-cat 50   
   Kiểm tra `mm_processor_kwargs` của vLLM khớp `configure_vision_processor` (--vllm-mm-kwargs) để prompt token trùng nhau.
 * Theo dõi: `metrics.jsonl` (reward, exec, trunc, iou/sem/edge/cd, clip_frac, vopd_c, thời gian), `samples.jsonl`
   (code tốt nhất mỗi nhóm + lỗi). Reward hacking: xem ảnh render của mẫu điểm cao định kỳ (RLRF cảnh báo).
-* Smoke test đầy đủ với model tí hon: xem `tests/README_smoke.txt` (chạy trên runtime sau `setup_blender.sh`).

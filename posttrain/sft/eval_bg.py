@@ -6,9 +6,9 @@
          --target-geo gt.jsonl: thêm pháp tuyến cho target dựng trước (cần cho normal consistency)
 
 python sft/eval_bg.py gen   --root out/bg_eval --adapter results/sft_v2_final --out out/bg_eval/gen_v2.jsonl
-python sft/eval_bg.py score --root out/bg_eval --gen out/bg_eval/gen_v2.jsonl --blender B --out out/bg_eval/score_v2
+python sft/eval_bg.py score --root out/bg_eval --gen out/bg_eval/gen_v2.jsonl --out out/bg_eval/score_v2
 
-Prompt/ảnh khớp SFT: system prompt image_to_3d (sft/prompts), user prompt chuẩn, 4 ảnh 448 RGB (đã ghép nền sẵn).
+Prompt/ảnh khớp SFT: system prompt image_to_3d (sft/prompts), user prompt chuẩn, 4 ảnh 378 RGB (đã ghép nền sẵn).
 """
 from __future__ import annotations
 
@@ -27,7 +27,15 @@ sys.path.insert(0, os.path.join(HERE, ".."))
 from algo.prompting import (clean_code, configure_vision_processor, load_images, make_msgs,  # noqa: E402
                             render_template, system_prompt)
 from algo.code_style import style_stats  # noqa: E402
-from models.youtu_vl import DEFAULT_MODEL, is_youtu_vl, load_vlm, prepare_processor_inputs  # noqa: E402
+from models.molmo3 import (  # noqa: E402
+    DEFAULT_MAX_CROPS,
+    DEFAULT_MODEL,
+    is_molmo3,
+    load_vlm,
+    prepare_processor_inputs,
+    save_molmo3_processor,
+    stop_token_ids,
+)
 
 SYS_PROMPT = os.path.join(HERE, "prompts", "image_to_3d_system_prompt.txt")
 
@@ -63,9 +71,10 @@ def merge_adapter(a):
         merge_adapter=bool(a.adapter),
         patch_for_train=False,
         img_tokens=280,
+        max_crops=a.max_crops,
     )
     model.save_pretrained(a.merged, safe_serialization=True)
-    proc.save_pretrained(a.merged)
+    save_molmo3_processor(proc, a.merged)
     del model
     return a.merged
 
@@ -84,13 +93,14 @@ def gen_vllm(a, tasks, sys_text):
     from vllm import LLM, SamplingParams
 
     path = merge_adapter(a)
-    proc = AutoProcessor.from_pretrained(path)
+    proc = AutoProcessor.from_pretrained(path, trust_remote_code=is_molmo3(a.model))
+    configure_vision_processor(proc, 280, max_crops=a.max_crops)
     prompts = build_prompts(tasks, proc, sys_text)
     # kiểm tra số token prompt HF vs vLLM (lệch → tiền xử lý ảnh khác SFT)
-    hf_len = int(proc(text=[prompts[0][0]], images=[prompts[0][1]], return_tensors="pt")["input_ids"].shape[1])
+    hf_len = int(prepare_processor_inputs(proc, [prompts[0][0]], [prompts[0][1]], return_tensors="pt")["input_ids"].shape[1])
     llm = LLM(model=path, tensor_parallel_size=a.tp, dtype={"bf16": "bfloat16", "fp16": "float16"}[a.dtype],
               max_model_len=a.max_model_len, gpu_memory_utilization=a.vllm_mem, limit_mm_per_prompt={"image": 4},
-              seed=0)  # không ép prefix caching: Qwen3.5 lai (Gated DeltaNet) — để vLLM tự chọn theo kiến trúc
+              trust_remote_code=is_molmo3(a.model), seed=0)
     sp = SamplingParams(n=1, temperature=0.0, max_tokens=a.max_new_tokens)
     inputs = [{"prompt": p, "multi_modal_data": {"image": imgs}} for p, imgs in prompts]
     t0 = time.time()
@@ -115,13 +125,14 @@ def gen_hf(a, tasks, sys_text):
         patch_for_train=True,
         omit_logits_when_labels=False,
         img_tokens=280,
+        max_crops=a.max_crops,
     )
-    configure_vision_processor(proc, 280)
+    configure_vision_processor(proc, 280, max_crops=a.max_crops)
     proc.tokenizer.padding_side = "left"
     model.eval()
     prompts = build_prompts(tasks, proc, sys_text)
     tok = proc.tokenizer
-    eos = {tok.eos_token_id, tok.pad_token_id} - {None}
+    eos = (set(stop_token_ids(tok)) | {tok.pad_token_id}) - {None}  # <|im_end|> kết thúc lượt SFT
     res = []
     for i in range(0, len(prompts), a.batch):
         chunk = prompts[i:i + a.batch]
@@ -131,7 +142,8 @@ def gen_hf(a, tasks, sys_text):
         with torch.no_grad():
             out = model.generate(**enc, max_new_tokens=a.max_new_tokens, do_sample=False,
                                  pad_token_id=tok.pad_token_id or tok.eos_token_id)
-        for j, row in enumerate(out[:, P:].tolist()):
+        seqs = out.sequences if hasattr(out, "sequences") else out
+        for j, row in enumerate(seqs[:, P:].tolist()):
             ids, stopped = [], False
             for t in row:
                 if t in eos:  # gồm cả pad của các chuỗi đã xong sớm trong batch
@@ -156,8 +168,8 @@ def cmd_gen(a):
         log("MERGE_DONE", a.merged)
         return
     log(f"{len(tasks)} task, backend={a.backend}, adapter={a.adapter or 'none'}")
-    if a.backend == "vllm" and is_youtu_vl(a.model) and not a.no_fallback:
-        log("vLLM chưa hỗ trợ YoutuVLForConditionalGeneration -> dùng HF generate (batched SDPA)")
+    if a.backend == "vllm" and is_molmo3(a.model) and not a.no_fallback:
+        log("vLLM chuẩn chưa hỗ trợ Molmo3ForConditionalGeneration (cần plugin molmo3-vllm) -> dùng HF generate (batched SDPA)")
         outs = gen_hf(a, tasks, sys_text)
     elif a.backend == "vllm":
         try:
@@ -354,7 +366,7 @@ def sheet_for(base_id, rows, root, out_path, cell=150):
 
 def cmd_score(a):
     from algo.rewarder import Rewarder
-    from env.pool import BlenderPool
+    from env.pool import HarnessPool
     from env.reward import RewardConfig
 
     tasks = {t["id"]: t for t in load_tasks(a.root, a.tasks)}
@@ -366,7 +378,7 @@ def cmd_score(a):
     keep = {i for i, g in enumerate(gens) if g["base_id"] in keep_bases}
     cfg = RewardConfig(use_sem=not a.no_sem)
     t0 = time.time()
-    with BlenderPool(a.blender, workers=a.workers, threads=a.threads, work_dir=os.path.join(a.out, "_work")) as pool:
+    with HarnessPool(workers=a.workers, threads=a.threads, work_dir=os.path.join(a.out, "_work")) as pool:
         if a.target_geo:
             refresh_target_geometry(pool, a.target_geo, tasks)
         rw = Rewarder(pool, cfg, os.path.join(a.out, "render"), device=a.device, res=a.res, samples=a.samples,
@@ -423,6 +435,7 @@ def main():
     g.add_argument("--vllm-mem", type=float, default=0.9)
     g.add_argument("--max-model-len", type=int, default=16384)
     g.add_argument("--max-new-tokens", type=int, default=12288, help="= max_len lúc SFT (eval30 dùng 8192 → cắt cụt)")
+    g.add_argument("--max-crops", type=int, default=DEFAULT_MAX_CROPS)
     g.add_argument("--batch", type=int, default=8, help="backend hf")
     g.add_argument("--no-fallback", action="store_true", help="vLLM lỗi thì dừng, không chuyển sang HF")
     g.add_argument("--merge-only", action="store_true", help="chỉ merge base+adapter ra --merged rồi thoát")
@@ -431,7 +444,7 @@ def main():
     s.add_argument("--root", required=True)
     s.add_argument("--tasks", default="")
     s.add_argument("--gen", required=True)
-    s.add_argument("--blender", required=True)
+    s.add_argument("--blender", default=None, help="bỏ qua (lõi Forma không cần Blender)")
     s.add_argument("--out", required=True)
     s.add_argument("--workers", type=int, default=4)
     s.add_argument("--threads", type=int, default=1)

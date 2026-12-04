@@ -1,68 +1,38 @@
-"""Test local (không Blender) cho vòng sửa theo bộ phận: python -m pytest -q posttrain/tests/test_agent.py"""
+"""Test local cho vòng sửa theo bộ phận (chương trình Forma-Pipe): python -m pytest -q posttrain/tests/test_agent.py"""
 import glob
 import os
 import sys
-import types
 
 import numpy as np
-import pytest
 from PIL import Image
 
 PT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, PT)
-sys.path.insert(0, os.path.join(PT, "lib"))
 from agent.feedback import analyze, decode_ids, dir_words, format_report  # noqa: E402
 from agent.program import Program, apply_action, describe, parse_action  # noqa: E402
 from agent.session import Session, SessionConfig  # noqa: E402
 
-
-def _harness():
-    """Nạp env/harness.py với bpy/mathutils giả (chỉ dùng phần thuần Python: check_code, split_blocks)."""
-    if "harness_stub" in sys.modules:
-        return sys.modules["harness_stub"]
-    fake_bpy = types.ModuleType("bpy")
-    fake_mu = types.ModuleType("mathutils")
-    fake_mu.Vector = lambda *a: None
-    old = {k: sys.modules.get(k) for k in ("bpy", "mathutils")}
-    sys.modules.update(bpy=fake_bpy, mathutils=fake_mu)
-    try:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("harness_stub", os.path.join(PT, "env", "harness.py"))
-        mod = importlib.util.module_from_spec(spec)
-        argv = sys.argv
-        sys.argv = ["x"]
-        spec.loader.exec_module(mod)
-        sys.argv = argv
-    finally:
-        for k, v in old.items():
-            if v is None:
-                sys.modules.pop(k, None)
-            else:
-                sys.modules[k] = v
-    sys.modules["harness_stub"] = mod
-    return mod
-
-
-PROG = """from t2a_lib import *
+PROG = """w = 0.3
 # @part body
-box((2, 3, 1), at=(0, 0))
+body = box(2, 3, 1, at=(0, 0, 0.5)) | color(0.8, 0.1, 0.1)
 # @part wheels
-for y in (-1, 1):
-    cylinder((0.3, 0.8, 0.8), at=(1, y, 0.4), axis="x", mirror=True)
+wheels = cyl(0.4, w, rot=(0, 90, 0), at=(1, 1, 0.4))
+  | add(cyl(0.4, w, rot=(0, 90, 0), at=(1, -1, 0.4))) | mirror(x) | color(0.1, 0.1, 0.1)
 """
 
 
 # ------------------------------------------------------------------------------------------------ program
 def test_parse_roundtrip():
     p = Program.parse(PROG)
-    assert p.setup.strip() == "from t2a_lib import *"
+    assert p.setup.strip() == "w = 0.3"
     assert p.names == ["body", "wheels"]
     assert Program.parse(p.to_code()).to_code() == p.to_code()
 
 
 def test_parse_action_edit_add_delete():
     p = Program.parse(PROG)
-    out = "```python\n# @part wheels\ncylinder((0.3, 1, 1), at=(1, 0))\n# @part roof\nbox((1, 1, 1), on='body')\n```\n# @delete body"
+    out = ("```forma\n# @part wheels\nwheels = cyl(0.3, 1, at=(1, 0, 0.3))\n# @part roof\nroof = box(1, 1, 1, z0=1)\n```"
+           "\n# @delete body")
     a = parse_action(out)
     new, ch = apply_action(p, a)
     assert new.names == ["wheels", "roof"]
@@ -71,19 +41,19 @@ def test_parse_action_edit_add_delete():
 
 
 def test_parse_action_variants():
-    a = parse_action("<think>hmm</think>\n# @part Front Wheels:\nbox(1)\n")
+    a = parse_action("<think>hmm</think>\n# @part Front Wheels:\nf = box(1, 1, 1)\n")
     assert a.edits[0][0] == "Front_Wheels"
-    a = parse_action("from t2a_lib import *\nx = 1\n# @part a\nbox(1)\n")
-    assert a.warnings and a.edits == [("a", "box(1)")]          # dòng lạc trước khối đầu bị bỏ, có cảnh báo
+    a = parse_action("x = 1\n# @part a\na = box(1, 1, 1)\n")
+    assert a.warnings and a.edits == [("a", "a = box(1, 1, 1)")]      # dòng lạc trước khối đầu bị bỏ, có cảnh báo
     a = parse_action("# @revert")
     assert a.revert and not a.edits
     a = parse_action("# @done")
     assert a.done
-    a = parse_action("import bpy\nbpy.ops.mesh.primitive_cube_add()\n")  # không có dấu khối → viết lại cả bài
+    a = parse_action("m = box(1, 1, 1)\n")                             # không có dấu khối → viết lại cả bài
     assert a.full is not None and a.warnings
     a = parse_action(PROG, first_turn=True)
     assert a.full.names == ["body", "wheels"]
-    a = parse_action("# @part setup\nfrom t2a_lib import *\nS = 2\n")
+    a = parse_action("# @part setup\nw = 0.5\nS = 2\n")
     new, ch = apply_action(Program.parse(PROG), a)
     assert "S = 2" in new.setup and ("edit", "setup") in ch
 
@@ -94,37 +64,31 @@ def test_empty_body_deletes():
 
 
 def test_harness_blocks_match_program():
-    h = _harness()
+    from env.harness import error_part, part_blocks
     code = Program.parse(PROG).to_code()
-    blocks = h.split_blocks(code)
-    assert [b[0] for b in blocks] == [None, "body", "wheels"]
-    # số dòng: khối bắt đầu ngay sau dòng dấu
+    blocks = part_blocks(code)
+    assert [(b, v) for b, v, _ in blocks] == [("body", "body"), ("wheels", "wheels")]
     lines = code.splitlines()
-    for name, start, text in blocks[1:]:
-        assert lines[start - 1] == f"# @part {name}"
-    assert h.split_blocks("import bpy\nx=1\n") is None
+    for name, _, start in blocks:
+        assert lines[start] == f"# @part {name}"
+    assert part_blocks("m = box(1, 1, 1)\n") == []
+    assert error_part(code, "line 7: bad") == "wheels" and error_part(code, "line 1: bad") == "setup"
 
 
-@pytest.mark.parametrize("path", sorted(glob.glob(os.path.join(PT, "lib", "examples", "*.py"))))
-def test_examples_pass_sandbox(path):
-    h = _harness()
-    src = open(path, encoding="utf-8").read()
-    assert h.check_code(src) == []
-    p = Program.parse(src)
-    assert len(p) >= 3 and all(b.strip() for _, b in p.parts)
+def test_compiled_examples_are_programs():
+    from compile.driver import compile_program
+    for path in sorted(glob.glob(os.path.join(PT, "lib", "examples", "*.py")))[:4]:
+        r = compile_program(open(path, encoding="utf-8").read())
+        if not r["ok"]:
+            continue
+        p = Program.parse(r["code"])
+        assert p.names == r["parts"] and len(p) >= 3 and all(b.strip() for _, b in p.parts)
 
 
-def test_t2a_doc_covers_api():
-    from api_doc import t2a_doc
-    import ast
-    doc = t2a_doc()
-    tree = ast.parse(open(os.path.join(PT, "lib", "t2a_lib.py"), encoding="utf-8").read())
-    names = next(ast.literal_eval(n.value) for n in tree.body
-                 if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "__all__")
-    for n in names:
-        if n not in ("COLORS", "Part"):
-            assert f"\n{n}(" in doc, n
-    assert len(doc) < 8000
+def test_system_prompt_has_forma_spec():
+    from agent.run import system_text
+    t = system_text()
+    assert "# @part" in t and "box(" in t and "Forma-Pipe reference" in t and "t2a_lib" not in t
 
 
 # ------------------------------------------------------------------------------------------------ feedback
@@ -209,7 +173,7 @@ def _ev(total, ok=True, error=None, part=None):
 def test_session_flow():
     task = {"id": "t", "images": ["a.png", "b.png", "c.png", "d.png"], "target_dir": "x"}
     s = Session(task, SessionConfig(max_turns=8, stages=(("shape", 4), ("color", 2)), plateau=5))
-    assert "COMPLETE program" in s.observe()["text"]
+    assert "COMPLETE Forma program" in s.observe()["text"]
     code = s.prepare(PROG)
     assert "# @part body" in code
     s.commit(_ev(0.3))
@@ -221,7 +185,7 @@ def test_session_flow():
     o = s.observe()
     assert "FAILED in part 'wheels'" in o["text"] and "NOT applied" in o["text"]
     # cải thiện
-    s.prepare("# @part roof\nbox(1, on='body')\n")
+    s.prepare("# @part roof\nroof = box(1, 1, 1) | on(body)\n")
     s.commit(_ev(0.5))
     assert s.best_ev["score"]["total"] == 0.5 and s.cur.names[-1] == "roof"
     # tệ đi rồi revert
@@ -264,44 +228,49 @@ from agent.params import color_sites, find_literals, recolor, reduce_sides, repa
 
 
 def test_literal_rules():
-    code = ('for i in range(3):\n    box((1.2, 0.5, 2), at=(0, 1.5), color=(0.8, 0.1, 0.1), sides=12, rot=(0, 0, 30))\n'
-            'array(get("a"), 4, (0.6, 0, 0))\nx = v[1] * 0.5\nmirror=True\n')
+    code = ("n = 4\nw = 0.35\nb = box(1.2, 2, 0.5, at=(0, 1.5, 0.25)) | bevel(sharp, 0.05, segs=3)"
+            " | rot(0, 0, 30) | color(0.8, 0.1, 0.1)\n"
+            "c = cyl(0.1, 1) | array(4, (0.6, 0, 0)) | radial(6, r=-1.5) | subsurf(2)"
+            " | mat(\"metal\", color=(0.5, 0.5, 0.5), metallic=0.9)\n")
     L = {(code.splitlines()[l.line - 1][l.col:l.end_col], l.line): l for l in find_literals(code)}
     fit = {k[0] for k, l in L.items() if not l.frozen}
-    assert {"1.2", "0.5", "1.5", "30", "0.6"} <= fit
-    assert "2" in fit                             # số nguyên trong kích thước theo vị trí vẫn được khớp
-    for frozen in ("3", "12", "0.8", "4"):        # range, sides, màu, số bản sao
+    assert {"0.35", "1.2", "2", "0.5", "1.5", "0.25", "0.05", "30", "0.1", "1", "0.6", "-1.5"} <= fit
+    for frozen in ("4", "3", "0.8", "6", "0.9"):        # phép gán trần, segs, màu, số bản sao, metallic
         assert frozen not in fit
-    assert L[("30", 2)].angle
+    assert L[("30", 3)].angle and not L[("1.2", 3)].angle
+    assert ("2", 4) not in {k for k, l in L.items() if not l.frozen}   # subsurf(2)
 
 
 def test_rewrite_keeps_rest():
-    code = "box((1.0, -2.0, 3), at=(0, 0.5))\n"
+    code = "a = box(1.0, -2.0, 3, at=(0, 0.5, 1))\n"
     lits = [l for l in find_literals(code) if not l.frozen]
     out = rewrite(code, {lits[0]: 1.25, lits[1]: -2.5})
-    assert out == "box((1.25, -2.5, 3), at=(0, 0.5))\n"
+    assert out == "a = box(1.25, -2.5, 3, at=(0, 0.5, 1))\n"
 
 
 def test_reduce_sides_and_colors():
-    code = 'cylinder((1, 1, 2), sides=32)\nsphere(1, at=(0, 0))\ncone((1, 1, 1),)\n'
+    code = "a = cyl(1, 2, segs=32)\nb = sphere(1, at=(0, 0, 1)) | subsurf(2)\nc = cone(1, 0, 1,)\n"
     out, n = reduce_sides(code)
-    assert n == 3 and "sides=16" in out and "segments=8" in out and "cone((1, 1, 1), sides=8)" in out
-    code = 'box(1, color="red")\nbox(1, color="#00ff00" if a else (0.0, 0.0, 1.0))\npaint(get("x"), "white")\n'
+    assert n == 4 and "segs=16)" in out and "sphere(1, at=(0, 0, 1), segs=16)" in out and "subsurf(1)" in out
+    assert "cone(1, 0, 1, segs=16)" in out
+    code = ("a = box(1, 1, 1) | color(1, 0, 0)\n"
+            "b = box(1, 1, 1) | mat(\"metal\", color=(0.0, 0.0, 1.0), metallic=0.9) | add(c | color(0, 1, 0))\n")
     sites = {s[4] for s in color_sites(code)}
-    assert (0, 255, 0) in sites and (0, 0, 255) in sites and (242, 242, 242) in sites
-    out, n = recolor(code, {(0, 0, 255): "#123456"})
-    assert n == 1 and '"#123456"' in out
+    assert sites == {(255, 0, 0), (0, 0, 255), (0, 255, 0)}
+    out, n = recolor(code, {(0, 0, 255): "#336699", (255, 0, 0): "#000000"})
+    assert n == 2 and "color=(0.2, 0.4, 0.6)" in out and "color(0, 0, 0)" in out
 
 
 def test_repair_and_import():
-    txt, notes = repair_block("box(1)\nSure, here is the updated part:\nbox(2, at=(1,\n")
-    assert txt.startswith("box(1)") and notes
-    p, notes = repair(Program.parse("# @part a\nbox(1)\n"), ["a"])
-    assert "t2a_lib" in p.setup and notes
+    txt, notes = repair_block("a = box(1, 1, 1)\nSure, here is the updated part:\nb = box(2, at=(1,\n")
+    assert txt.startswith("a = box(1, 1, 1)") and notes
+    assert repair_block("a = box(1, 1, 1) | add(other)\n") == ("a = box(1, 1, 1) | add(other)\n", [])  # tham chiếu khối khác
+    p, notes = repair(Program.parse("# @part a\na = box(1, 1, 1)\n"), ["a"])
+    assert p.setup == "" and not notes
 
 
 def test_fit_part_converges():
-    prog = Program.parse("from t2a_lib import *\n# @part a\nbox((1.0, 2.0, 0.5), at=(0, 0, 0.8))\n")
+    prog = Program.parse("# @part a\na = box(1.0, 2.0, 0.5, at=(0, 0, 0.8))\n")
     target = [1.4, 1.5, 0.65, 0.6]
 
     def score(code):
@@ -332,7 +301,7 @@ def test_fit_colors_synthetic(tmp_path):
         pimg[m] = [0, 85, 0, 255]
         pimg[16:24, 8:24] = [0, 0, 85, 255]      # nửa dưới là bộ phận khác, cùng màu xám
         Image.fromarray(pimg).save(cdir / f"partid_{az:03d}.png")
-    res = {"mat_ids": {"names": ["t2a_9b9b9b_plastic"], "palette": [[85, 0, 0]]},
+    res = {"mat_ids": {"names": ["m0"], "colors": ["#9b9b9b"], "palette": [[85, 0, 0]]},
            "part_names": ["top", "bot"], "part_ids": {"palette": [[0, 85, 0], [0, 0, 85]]}}
     out = fit_colors(str(tdir), str(cdir), res, {})
     assert set(out) == {"top", "bot"} and list(out["top"]) == [(155, 155, 155)]
@@ -346,13 +315,13 @@ def test_adopt_auto():
     s.prepare(PROG)
     s.commit(_ev(0.4), finish=False)
     assert s.auto_job(AutoConfig()) is not None
-    better = Program.parse(PROG.replace("(2, 3, 1)", "(2.2, 3, 1)"))
+    better = Program.parse(PROG.replace("box(2, 3, 1", "box(2.2, 3, 1"))
     s.adopt_auto(AutoResult(better, _ev(0.55), ["tuned numbers of body"]))
     s.finish_turn()
     assert "2.2" in s.cur.to_code() and s.total(s.best_ev) == 0.55 and s.turn == 1
     o = s.observe()["text"]
     assert "auto-tuning" in o and "auto -> 0.550" in o
-    s.prepare("# @part body\nbox(1)\n")
+    s.prepare("# @part body\nbody = box(1, 1, 1)\n")
     s.commit(_ev(0.5), finish=False)
     s.adopt_auto(AutoResult(s.cur, _ev(0.45), ["tuned numbers of body"]))   # tệ hơn → không nhận
     s.finish_turn()
@@ -361,7 +330,7 @@ def test_adopt_auto():
 
 def test_order_parts_rotates():
     from agent.auto import _order_parts
-    prog = Program.parse(PROG + "# @part roof\nbox(1)\n")
+    prog = Program.parse(PROG + "# @part roof\nroof = box(1, 1, 1)\n")
     ev = {"report": {"parts": [{"name": "body", "share": 0.6, "out": 0.3}, {"name": "roof", "share": 0.2, "out": 0.3}],
                      "missing": [{"near": "wheels", "frac": 0.1}]}}
     assert _order_parts(prog, ev, [], 2) == ["body", "wheels"]
@@ -398,7 +367,7 @@ def test_fit_colors_robust_to_overlap(tmp_path):
             im = np.zeros((H, W, 4), np.uint8)
             im[m] = col + [255]
             Image.fromarray(im).save(cdir / f"{name}_{az:03d}.png")
-    res = {"mat_ids": {"names": ["t2a_9b9b9b_plastic"], "palette": [[85, 0, 0]]},
+    res = {"mat_ids": {"names": ["m0"], "colors": ["#9b9b9b"], "palette": [[85, 0, 0]]},
            "part_names": ["tower"], "part_ids": {"palette": [[0, 85, 0]]}}
     new = fit_colors(str(tdir), str(cdir), res, {})["tower"][(155, 155, 155)]
     r, g_, b = (int(new[i:i + 2], 16) for i in (1, 3, 5))

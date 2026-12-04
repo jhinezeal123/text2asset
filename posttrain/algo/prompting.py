@@ -9,10 +9,17 @@ import sys
 
 from PIL import Image
 
+from models.molmo3 import (  # noqa: E402
+    DEFAULT_IMG_SIZE,
+    _is_molmo3_processor,
+    normalize_messages_for_molmo3,
+    turn_end_token,
+)
+
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
 from api_doc import api_doc  # noqa: E402
 
-IMG_SIZE = 448
+IMG_SIZE = DEFAULT_IMG_SIZE
 
 LIB_HEADER = ("\n\nA helper library is available inside the sandbox. Prefer it for organic creatures; plain bpy/bmesh "
               "is still allowed and can be mixed in (e.g. extra parts, props, terrain).\n")
@@ -22,11 +29,15 @@ LIB_HEADER = ("\n\nA helper library is available inside the sandbox. Prefer it f
 SFT_VIEW_NAMES = ["Image_005.png", "Image_015.png", "Image_025.png", "Image_035.png"]
 
 
-def build_user_prompt(view_names: list[str]) -> str:
-    """Chỉ số lượng ảnh là quan trọng; tên thật (color_045.png…) được thay bằng tên chuẩn lúc SFT."""
+def build_user_prompt(view_names: list[str], lang: str = "bpy") -> str:
+    """Chỉ số lượng ảnh là quan trọng; tên thật (color_045.png…) được thay bằng tên chuẩn lúc SFT.
+    lang="forma": lõi mới (Forma-Pipe); mặc định "bpy" giữ nguyên prompt cũ cho các công cụ dữ liệu bpy."""
     n = len(view_names)
     names = SFT_VIEW_NAMES[:n] if n <= len(SFT_VIEW_NAMES) else [v.replace(".webp", ".png") for v in view_names]
     vlist = ", ".join(names)
+    if lang == "forma":
+        return ("Reconstruct the object shown in the following reference image(s) as a Forma-Pipe program. "
+                f"Treat all images as views of the SAME object.\n\n[reference images: {vlist}]")
     return ("Reconstruct the object shown in the following reference image(s) as a Blender 5.0 Python script. "
             f"Treat all images as views of the SAME object.\n\n[reference images: {vlist}]")
 
@@ -35,12 +46,23 @@ def system_prompt(base: str, with_lib: bool) -> str:
     return base + (LIB_HEADER + api_doc() if with_lib else "")
 
 
-def make_msgs(sys_text: str, view_names: list[str], n_images: int, extra_user: str = ""):
-    u = [{"type": "image"}] * n_images + [{"type": "text", "text": build_user_prompt(view_names) + extra_user}]
+def make_msgs(sys_text: str, view_names: list[str], n_images: int, extra_user: str = "", lang: str = "forma"):
+    u = [{"type": "image"}] * n_images + [{"type": "text", "text": build_user_prompt(view_names, lang) + extra_user}]
     return [{"role": "system", "content": [{"type": "text", "text": sys_text}]}, {"role": "user", "content": u}]
 
 
 def render_template(processor, msgs, add_generation_prompt=True) -> str:
+    if _is_molmo3_processor(processor):
+        norm_msgs = normalize_messages_for_molmo3(msgs)
+        s = processor.apply_chat_template(norm_msgs, add_generation_prompt=add_generation_prompt, tokenize=False)
+        if not add_generation_prompt and norm_msgs and norm_msgs[-1].get("role") == "assistant":
+            # Upstream omits the closing token of the last assistant turn; always end with the turn terminator
+            # (`<|im_end|>`), not `eos_token`, which may equal pad and would then be masked out of the labels.
+            end_tok = turn_end_token(processor.tokenizer)
+            s = s.rstrip()
+            if not s.endswith(end_tok):
+                s = s + end_tok
+        return s
     try:
         s = processor.apply_chat_template(msgs, add_generation_prompt=add_generation_prompt, enable_thinking=False,
                                           tokenize=False)
@@ -49,12 +71,12 @@ def render_template(processor, msgs, add_generation_prompt=True) -> str:
     return s if add_generation_prompt else s.strip()
 
 
-def configure_vision_processor(processor, img_tokens: int = 280):
+def configure_vision_processor(processor, img_tokens: int = 280, max_crops: int | None = None):
+    if _is_molmo3_processor(processor):
+        processor.max_crops = int(max_crops) if max_crops is not None else (1 if int(img_tokens) <= 450 else 4)
+        return
     ip = getattr(processor, "image_processor", None)
     if ip is None:
-        return
-    if hasattr(ip, "max_num_patches") and not hasattr(ip, "min_pixels"):
-        ip.max_num_patches = max(int(img_tokens) * 4, 784)
         return
     if hasattr(ip, "max_soft_tokens"):
         ip.max_soft_tokens = img_tokens
@@ -93,9 +115,9 @@ def clean_code(text: str) -> str:
         text = text.rsplit("</think>", 1)[1]
     if "<channel|>" in text:
         text = text.rsplit("<channel|>", 1)[1]
-    blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", text, flags=re.S)
+    blocks = re.findall(r"```(?:python|py|forma)?\s*\n(.*?)```", text, flags=re.S)
     if blocks:
         return max(blocks, key=len).strip() + "\n"
-    text = re.sub(r"^\s*```(?:python|py)?\s*\n", "", text)
+    text = re.sub(r"^\s*```(?:python|py|forma)?\s*\n", "", text)
     text = re.sub(r"\n```\s*$", "", text)
     return text.strip() + "\n"

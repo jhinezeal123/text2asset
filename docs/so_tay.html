@@ -474,8 +474,210 @@ dialog.dlg::backdrop { background: rgba(8, 20, 22, 0.5); backdrop-filter: blur(3
 <!-- Nguồn dữ liệu: khối JSON dưới đây. Claude sửa sau mỗi thí nghiệm (đổi "updated"); nút "Lưu vào file" trên trang cũng ghi đè khối này. Checklist và bản nháp chỉ lưu trên trình duyệt. -->
 <script type="application/json" id="sotay-data">
 {
- "updated": "2026-12-02",
+ "updated": "2026-12-04",
  "reports": [
+  {
+    "id": "EXP-11",
+    "date": "2026-12-04",
+    "status": "done",
+    "note": "Chạy local (CPU, wasmtime), không cài gì ngoài file wasm 850 KB tải vào posttrain/env/_hullyeah/ (gitignore). Ảnh kiểm tra nằm trong scratchpad, đã xem.",
+    "title": "Hullyeah làm khâu kiểm tra lỗi hình học trong harness (thay mã đếm đảo tự viết)",
+    "question": "Hullyeah (wrong-nebula/hullyeah v0.3.0) có thay được Forma không, và nếu chỉ dùng làm hậu kỳ thì phát hiện mảnh lơ lửng có đúng hơn mã voxel cũ (geom._islands) không?",
+    "method": [
+      [
+        "Đọc mã nguồn",
+        "Bảng lệnh trong crates/hullyeah-lang: nguồn hình chỉ có load(file) và scan_fixture (5 mẫu cố định), không có primitive/boolean → không thay được Forma; chỉ làm hậu kỳ."
+      ],
+      [
+        "Tích hợp",
+        "env/hullyeah.py nạp wasm qua wasmtime (ABI giống Forma, ghim sha256); harness chạy `weld | audit` trên GLB mô hình cuối; mục tiêu .glb/.obj/.stl đọc qua Hullyeah (áp transform node glTF mà parse_glb bỏ qua)."
+      ],
+      [
+        "So sánh",
+        "40 chương trình ngẫu nhiên corpus_forma_part_000 (37 chạy được, 3 Forma TIMEOUT); 60 chương trình replay gen_assets (10 loại × 6 seed); xem ảnh các mẫu lệch."
+      ]
+    ],
+    "results": [
+      {
+        "type": "table",
+        "cap": "Hullyeah audit so với mã cũ (geom._components + _islands)",
+        "head": [
+          "Mục",
+          "Mã cũ",
+          "Hullyeah"
+        ],
+        "num": [],
+        "rows": [
+          [
+            "Đếm thành phần",
+            "trên mesh đã cắt theo nhãn bộ phận → thổi phồng (vd 23, 25 cho vật liền một khối)",
+            "trên mesh cuối sau weld (C=1 cho các vật đó)"
+          ],
+          [
+            "Ngưỡng 'chạm nhau'",
+            "lưới voxel 1/48 + 26 láng giềng ≈ khe tới ~8% kích thước",
+            "0,4% đường chéo hộp bao (khoảng cách đỉnh–tam giác thật)"
+          ],
+          [
+            "Mẫu lệch (37 mẫu corpus)",
+            "bỏ sót 3 mẫu có mảnh rời; 2 mẫu khác gộp 7→3, 6→3 đảo",
+            "đúng cả 5 khi xem ảnh (chân rời, cánh tủ hở, lớp bánh hở, núm hở)"
+          ],
+          [
+            "Thời gian",
+            "—",
+            "1–197 ms/mesh (≈0,14 tỉ lệnh wasm mỗi 1k tris), trần 150k tris"
+          ],
+          [
+            "Replay gen_assets (60)",
+            "lọc main_island_frac < 0,98",
+            "lọc floating_macro > 0: loại 3/60 (1 kiếm có ngọc lơ lửng — lỗi thật; 2 bàn picnic có ghế đứng riêng — không phải lỗi)"
+          ]
+        ]
+      }
+    ],
+    "conclusion": [
+      "Hullyeah không dựng hình được nên Forma vẫn là lõi; Hullyeah thay phần kiểm tra lỗi: watertight, n_components, n_islands, floating_parts (lớn/vụn), self_intersections. Bỏ geom._components/_islands và harness.load_obj.",
+      "Hullyeah chỉ trả số mảnh (bản tóm tắt chữ, không có floating_vol_frac qua wasm) → phạt đổi từ 0,5 × (1 − main_island_frac) sang 0,1 × mảnh lớn + 0,02 × mảnh vụn, trần 0,5.",
+      "Chỉ phạt phần mảnh rời VƯỢT số của mục tiêu: bộ bàn + ghế riêng hay asset CC0 nhiều mesh rời không còn phạt model khi dựng đúng như mục tiêu (lỗi có từ trước của reward cũ).",
+      "Bộ lọc replay max_floating=0 chặt hơn bộ lọc cũ và loại nhầm bàn picnic (ghế đứng riêng trên đất); chấp nhận mất ~5% để chắc không học mảnh lơ lửng."
+    ],
+    "refs": [
+      "R-14",
+      "R-15",
+      "R-18",
+      "R-20"
+    ],
+    "data": [
+      "posttrain/env/hullyeah.py",
+      "posttrain/env/harness.py",
+      "posttrain/env/reward.py"
+    ]
+  },
+  {
+   "id": "EXP-10",
+   "date": "2026-12-03",
+   "status": "done",
+   "note": "Chạy trên Kaggle CPU kernel (t2a-pt-bpy-corpus v2) + hợp nhất Packed RGBA Parquet với pilot v2. Lưu tại posttrain/out/datasets_parquet/ (5 shard, 84,62 MB).",
+   "title": "Mở rộng corpus đa nguồn bpy thuần & đóng gói Packed RGBA Parquet (7.960 mẫu)",
+   "question": "Làm sao tăng mạnh dữ liệu `bpy` sạch từ cả ngoài HF lẫn trong HF (nhiều nguồn đa dạng) mà vẫn tránh hoàn toàn lỗi nền đen, tránh `MeshCoderDataset` (`bpy_lib`) và load tức thì từ Parquet?",
+   "method": [
+    [
+     "Đóng gói Parquet (`pack_parquet.py`)",
+     "Định nghĩa schema `PARQUET_SCHEMA` cố định (`img_bytes: list<binary>` giữ nguyên `.webp` RGBA alpha) và `write_parquet_shards(..., compression='zstd')`; chuyển `pilot_data.tar` (2.039 mẫu) sang `pilot_v2_part_*.parquet`."
+    ],
+    [
+     "Mở rộng nguồn `bpy` thuần (`build_bpy_corpus.py`)",
+     "Nạp sẵn 2.166 hash R-02 held-out / seed 0; thêm `sanitize_code` (tách fence, bỏ lệnh `stl_export`/`render.render`, chặn `bpy_lib` & hardcoded path); thêm `FreedomIntelligence/BlendNet`, `ThomasTheMaker/BlenderCAD-Filtered`, `gunduzcagri/ReGeZen-dLLM-Code-Blender-TR` (`lang=en`, `blender_exec=True`), mở rộng `bse` (`Score >= 1`) & `3dcode_clean`; bật chế độ `nornd` sau khi đủ quota ảnh để gom nhanh `bpy_qa`."
+    ],
+    [
+     "Hỗ trợ Parquet ở `sft_replay.py` & `bg_aug.py`",
+     "Nạp trực tiếp `*.parquet` bằng `pyarrow.parquet` từ RAM và truyền thẳng `bytes` qua `bg_aug.to_rgba` để ghép nền R-03 động lúc collate."
+    ]
+   ],
+   "results": [
+    {
+     "type": "table",
+     "cap": "Bảng tổng hợp thư mục `posttrain/out/datasets_parquet/` (7.960 mẫu)",
+     "head": ["Nguồn", "Loại dữ liệu", "Mesh RGBA", "Text QA / Đa lượt", "Tổng giữ"],
+     "num": [2, 3, 4],
+     "rows": [
+      ["`gen_assets_v2` + `replay`", "Nội bộ (`t2a_lib` 10 loại)", "—", "2.039 lượt", "2.039"],
+      ["`blendnet` (Apache-2.0)", "HF (`bpy` thuần)", "700", "700", "1.400"],
+      ["`regezen` (Apache-2.0, `en`)", "HF (`bpy` thuần)", "300", "1.000", "1.300"],
+      ["`3dcode_clean` (MIT, R-02 sạch)", "HF (`bpy` thuần)", "1.109", "0", "1.109"],
+      ["`bse` (CC-BY-SA-4.0)", "Ngoài HF (StackExchange)", "91", "1.010", "1.101"],
+      ["`blendercad` (CC-BY-4.0)", "HF (CAD -> `bpy`)", "600", "113", "713"],
+      ["`creatures` (CC0-1.0)", "Nội bộ (`creature_lib`)", "296", "0", "296"],
+      ["`github` (MIT / GPL-3.0)", "Ngoài HF", "0", "2", "2"],
+      ["Tổng hợp (`train=7.167 / val=793`)", "5 shard zstd (84,62 MB)", "3.096", "4.864", "7.960"]
+     ],
+     "hl": [8]
+    },
+    {
+     "type": "text",
+     "text": "Kiểm tra trực tiếp bằng `pyarrow` + `PIL`: 0 ảnh thiếu, 7/7 nguồn có ảnh đều đạt `mode=RGBA, min_alpha=0`, `R-02 held_hits=[]`, `seed0_hits=[]`. `sft_replay.load_replay_dataset` nạp toàn bộ 7.960 mẫu trong 2,54 giây."
+    },
+    {
+     "type": "text",
+     "text": "Ghi nhận kỹ thuật về `InternRobotics/MeshCoderDataset` (đã test bằng `HF_TOKEN`): dùng DSL riêng `from bpy_lib import *` (`create_curve(control_points=...)`), không chạy trên Blender 5.0 chuẩn và trùng 3 category held-out (`Hardware`, `Jar`, `LiteDoor`) → loại chủ động."
+    }
+   ],
+   "conclusion": [
+    "Thư mục hợp nhất `posttrain/out/datasets_parquet/` tăng quy mô dữ liệu sạch gấp ~2,7 lần (2.960 → 7.960 mẫu) và sẵn sàng truyền trực tiếp qua `DATA=/content/t2a/datasets_parquet` vào `run_sft_replay_colab.sh`.",
+    "Nhờ tách riêng pha chạy không render (`nornd`) sau khi đủ quota ảnh, `bpy_corpus` v2 gom được thêm 2.825 mẫu QA/text-to-code đã xác minh chạy sạch trên Blender 5.0 chỉ trong ~86 phút CPU Kaggle."
+   ],
+   "refs": ["R-02", "R-03", "R-04", "R-05", "R-15", "X-04", "H-07", "T-14"],
+   "data": ["posttrain/out/datasets_parquet/"]
+  },
+  {
+   "id": "EXP-09",
+   "date": "2026-12-03",
+   "status": "done",
+   "note": "Chạy trên Kaggle CPU kernel (t2a-pt-data-pilot v2 + t2a-pt-bpy-corpus v1). Kết quả tại posttrain/out/kaggle/pilot/pilot_data.tar và posttrain/out/kaggle/bpy_corpus/bpy_corpus_data.tar.",
+   "title": "Bộ dữ liệu SFT sạch đa nguồn & đa lượt v2 (2.960 mẫu)",
+   "question": "Làm sao có bộ dữ liệu SFT sạch cho Youtu-VL-4B-Instruct: hết lỗi nền đen R-03, sửa các lỗi pilot v1 (mái nhà bay, kiếm vỡ mảnh, # @done điểm thấp), và bổ sung cú pháp bpy/bmesh đa nguồn?",
+   "method": [
+    [
+     "Gói 1 (`pilot_data.tar`)",
+     "Nâng `gen_assets.py` từ 5 → 10 loại (thêm `chair`, `table`, `lamp`, `tower`, `barrel`), sửa mái `house` (`on='walls'`), sửa thứ tự `sword` (`blade` trước), lọc `# @done` vỡ mảnh / điểm < 0.65 và `fix` tụt < 0.01; chạy 30 chương trình/loại trên Kaggle CPU (`--stage pilot --pilot-n 30`)."
+    ],
+    [
+     "Gói 2 (`bpy_corpus_data.tar`)",
+     "Thu thập đa nguồn ngoài HF + sạch hóa trên Blender 5.0 (`build_bpy_corpus.py`): Blender StackExchange XML, GitHub (`blender/blender`, `BlenderAlchemy`, `BlenderFORGE`, `building_tools`), `BlenderBench`, `3DCodeData _geo` (loại 29 held-out + `seed 0`, R-02), `creature_lib`."
+    ],
+    [
+     "Kiểm định",
+     "Lọc AST (`harness.check_code`), chạy thật trên Blender 5.0, kiểm alpha RGBA (`min_alpha=0`, `fg_frac` 0.01–0.92), khử trùng SHA-256 toàn cục, kiểm tra mắt (Visual QA) gallery/contact sheet/`bg_preview.png`."
+    ]
+   ],
+   "results": [
+    {
+     "type": "table",
+     "cap": "Tổng hợp 2 gói dữ liệu SFT sạch đã tải về máy",
+     "head": ["Gói", "Mẫu (train/val)", "Dung lượng", "Đạt Blender 5.0", "Chi tiết chính"],
+     "num": [1, 2],
+     "rows": [
+      [
+       "`pilot_data.tar`",
+       "2.039 (1.841 / 198)",
+       "67,29 MB",
+       "298 / 300 (99,3%)",
+       "`first` 298, `add` 1.165, `fix` 158, `delete` 85, `done` 333"
+      ],
+      [
+       "`bpy_corpus_data.tar`",
+       "921 (834 / 87)",
+       "16,73 MB",
+       "AST -> Exec -> Gate",
+       "`bse` 455 (55 mesh + 400 QA), `3dcode_clean` 307, `creatures` 157, `github` 2"
+      ],
+      [
+       "Tổng",
+       "2.960 (2.675 / 285)",
+       "84,02 MB",
+       "0 ảnh thiếu",
+       "100% ảnh ref RGBA giữ alpha trong suốt, 0 rò rỉ R-02"
+      ]
+     ],
+     "hl": [2]
+    },
+    {
+     "type": "text",
+     "text": "Pilot v2 khắc phục triệt để 3 lỗi v1: `sword` đạt 30/30 (v1 chỉ 21/50) và luôn mở đầu bằng `blade`; `house` gắn khít mái lên tường; bộ lọc chất lượng loại 84 lượt nhiễu (`fix_small_drop=53`, `done_floating=18`, `done_low_score=13`), đưa tỉ lệ lượt sửa tụt điểm rõ (≥ 0.02) từ 75,6% lên 97,5% (237/243) và điểm cuối trung bình 0.824 → 0.839 (p10 0.675 → 0.714)."
+    },
+    {
+     "type": "text",
+     "text": "Ghi chú `bpy_corpus`: `blenderbench` (0/19) rớt vì script giả định sẵn scene `.blend`; `meshcoder` bỏ qua do Kaggle kernel không có `HF_TOKEN` cho repo gated; riêng `bse`, `3dcode_clean` và `creatures` cho 919/921 mẫu sạch không phụ thuộc token."
+    }
+   ],
+   "conclusion": [
+    "Cả 2 gói `pilot_data.tar` và `bpy_corpus_data.tar` đã đạt chuẩn đầu vào `sft_replay.py` (R-02, R-03, R-04, R-05, R-15) để train `tencent/Youtu-VL-4B-Instruct` trên Colab GPU.",
+    "Việc sửa nhánh `EMPTY_OR_DEGENERATE` giúp thu thêm 402 mẫu `bpy_qa` sạch (cú pháp thao tác scene/collection/modifier trên Blender 5.0) bên cạnh 519 mẫu mesh đa góc RGBA."
+   ],
+   "refs": ["R-02", "R-03", "R-04", "R-05", "R-15", "X-04", "H-07", "T-14"],
+   "data": ["posttrain/out/kaggle/pilot/pilot_data.tar", "posttrain/out/kaggle/bpy_corpus/bpy_corpus_data.tar"]
+  },
   {
    "id": "EXP-08",
    "date": "2026-11-30",
@@ -1614,7 +1816,7 @@ dialog.dlg::backdrop { background: rgba(8, 20, 22, 0.5); backdrop-filter: blur(3
    "k": "5",
    "name": "Harness + RL",
    "short": "vòng nhìn rồi sửa theo bộ phận, harness tự khớp số và màu",
-   "now": "Harness đã xong và qua smoke test trên Kaggle CPU với oracle. Chưa chạy với model; trainer RL chưa nối với vòng đa lượt.",
+   "now": "Lõi Forma (wasmtime) + kiểm tra lỗi hình học bằng Hullyeah (EXP-11: mảnh lơ lửng, kín, tự cắt; phạt theo số mảnh vượt mục tiêu). Chưa chạy với model; trainer RL chưa nối với vòng đa lượt.",
    "files": ["posttrain/agent/", "posttrain/env/harness.py", "posttrain/lib/t2a_lib.py", "posttrain/train_rl.py"]
   },
   {

@@ -1,4 +1,4 @@
-"""Reward đa thành phần cho chương trình bpy, so render/điểm của ứng viên với mục tiêu.
+"""Reward đa thành phần cho chương trình Forma, so render/điểm của ứng viên với mục tiêu.
 
     scorer = Scorer(RewardConfig(), device="cuda")
     out = scorer.score(cand_result, cand_dir, target_dir)   # cand_result = dict từ pool.run
@@ -18,7 +18,11 @@ Thành phần (bài học từ RLRF / cadrille / CAD-Coder / Visual-ERM):
            → thấy được mặt nghiêng sai, khối hộp thay cho khối tròn, bộ phận lún/nhô bên trong bóng đổ — chỗ IoU mù.
            Chỉ tính khi CẢ target và ứng viên có bản đồ (job maps=True); kèm số đo phụ (không vào tổng): outline (px),
            normal_med, normal_p15, rough_ratio, depth_err
-  phạt   : vượt ngân sách tris (log2), vỡ thành nhiều đảo (1 − main_island_frac)
+  phạt   : vượt ngân sách tris (log2); mảnh lơ lửng (Hullyeah audit, khe > 0.4% đường chéo hộp bao):
+           float_pen_macro × số mảnh lớn (> 0.5% thể tích) + float_pen_micro × số mảnh vụn, trần island_pen.
+           Hullyeah chỉ trả số mảnh (không trả tỉ lệ diện tích) → phạt theo đếm: mỗi mảnh rời là một lỗi nối khớp.
+           Chỉ phạt phần VƯỢT số mảnh của chính mục tiêu (bộ bàn + ghế đứng riêng, asset nhiều mesh rời không bị
+           phạt khi dựng đúng như mục tiêu).
 Bất biến xoay 90°/lật (tùy chọn, cho mục tiêu từ mesh không có hướng chuẩn): 4 góc chuẩn cách nhau 90° nên
 xoay quanh Z = hoán vị vòng ảnh; lật gương = đảo thứ tự góc + lật ngang ảnh. Chọn phép biến đổi theo IoU rồi
 dùng chung cho mọi thành phần (kể cả xoay/lật đám điểm cho Chamfer).
@@ -53,7 +57,9 @@ class RewardConfig:
     fs_main: int = 1                # F@5% vào tổng
     tri_budget: int = 20000         # giới hạn MeshPart của Roblox
     tri_pen: float = 0.1            # phạt mỗi lần gấp đôi ngân sách
-    island_pen: float = 0.5         # × (1 − main_island_frac)
+    float_pen_macro: float = 0.1    # mỗi mảnh lơ lửng lớn
+    float_pen_micro: float = 0.02   # mỗi mảnh vụn lơ lửng
+    island_pen: float = 0.5         # trần tổng phạt mảnh lơ lửng
     rot_invariant: bool = False
     mirror_invariant: bool = False
     sem_model: str = "facebook/dinov2-base"
@@ -319,8 +325,11 @@ class Scorer:
         # phạt
         tris = int(res.get("tris") or 0)
         pen_tris = cfg.tri_pen * max(0.0, math.log2(max(tris, 1) / cfg.tri_budget))
-        pen_isl = cfg.island_pen * (1.0 - float(res.get("main_island_frac", 1.0)))
-        out.update(pen_tris=pen_tris, pen_islands=pen_isl, tris=tris, n_islands=res.get("n_islands"))
+        extra_macro = max(0, int(res.get("floating_macro") or 0) - int(tg.meta.get("floating_macro") or 0))
+        extra_micro = max(0, int(res.get("floating_micro") or 0) - int(tg.meta.get("floating_micro") or 0))
+        pen_isl = min(cfg.island_pen, cfg.float_pen_macro * extra_macro + cfg.float_pen_micro * extra_micro)
+        out.update(pen_tris=pen_tris, pen_islands=pen_isl, tris=tris, n_islands=res.get("n_islands"),
+                   floating_parts=res.get("floating_parts"))
 
         # tổng: chuẩn hóa lại trọng số theo các thành phần có mặt
         parts = [(cfg.w_iou, iou), (cfg.w_edge, out["edge"])]

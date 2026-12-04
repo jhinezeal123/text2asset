@@ -1,31 +1,41 @@
 """Shared model loaders and compatibility patches for posttrain."""
 
-from .youtu_vl import (
+from .molmo3 import (
+    DEFAULT_IMG_SIZE,
+    DEFAULT_MAX_CROPS,
     DEFAULT_MODEL,
+    PEFT_SPEC,
     TRANSFORMERS_SPEC,
+    apply_liger_to_molmo3,
     chunked_causal_lm_loss,
     collect_special_ids,
     compute_response_marker,
-    ensure_pydensecrf_stub,
     find_lora_targets,
-    is_youtu_vl,
+    is_molmo3,
     load_vlm,
     lora_target_regex,
-    patch_youtu_vl_model,
+    normalize_messages_for_molmo3,
+    patch_molmo3_model,
     prepare_processor_inputs,
+    save_molmo3_processor,
 )
 
 __all__ = [
+    "DEFAULT_IMG_SIZE",
+    "DEFAULT_MAX_CROPS",
     "DEFAULT_MODEL",
+    "PEFT_SPEC",
     "TRANSFORMERS_SPEC",
+    "apply_liger_to_molmo3",
     "chunked_causal_lm_loss",
     "collect_special_ids",
     "compute_response_marker",
-    "ensure_pydensecrf_stub",
     "find_lora_targets",
-    "is_youtu_vl",
+    "is_molmo3",
     "load_vlm",
     "lora_target_regex",
-    "patch_youtu_vl_model",
+    "normalize_messages_for_molmo3",
+    "patch_molmo3_model",
     "prepare_processor_inputs",
+    "save_molmo3_processor",
 ]

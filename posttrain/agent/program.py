@@ -1,9 +1,9 @@
 """Chương trình chia bộ phận và lệnh sửa của model (thuần Python, không cần Blender).
 
 Chương trình:
-    from t2a_lib import *          ← phần mở đầu = bộ phận "setup"
+    w = 0.3                        ← phần mở đầu = bộ phận "setup" (biến phụ dùng chung)
     # @part body
-    box(...)
+    body = box(...) | color(...)   ← kết quả của bộ phận = biến gán cuối trong khối
     # @part wheels
     ...
 
@@ -37,17 +37,17 @@ def strip_fences(text: str) -> str:
     """Bỏ phần suy nghĩ và ```; nhiều khối code thì nối lại theo thứ tự (lượt sửa có thể chia nhiều khối)."""
     if "</think>" in text:
         text = text.rsplit("</think>", 1)[1]
-    fence = r"```(?:python|py)?[ \t]*\n(.*?)```"
+    fence = r"```(?:python|py|forma)?[ \t]*\n(.*?)```"
     blocks = re.findall(fence, text, flags=re.S)
     if blocks:
         # lệnh điều khiển viết ngoài khối code (vd "# @delete x" sau ```) vẫn được giữ
         outside = [ln for ln in re.sub(fence, "", text, flags=re.S).splitlines()
                    if DELETE.match(ln) or DIRECTIVE.match(ln)]
         return "\n".join([b.rstrip() for b in blocks] + outside) + "\n"
-    text = re.sub(r"^\s*```(?:python|py)?[ \t]*\n", "", text)
+    text = re.sub(r"^\s*```(?:python|py|forma)?[ \t]*\n", "", text)
     text = re.sub(r"\n```\s*$", "", text)
     if "```" in text:  # bị cắt cụt giữa khối: lấy phần sau dấu mở
-        text = re.split(r"```(?:python|py)?[ \t]*\n", text)[-1]
+        text = re.split(r"```(?:python|py|forma)?[ \t]*\n", text)[-1]
     return text.strip("\n") + "\n"
 
 

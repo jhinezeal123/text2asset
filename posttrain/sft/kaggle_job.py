@@ -4,11 +4,13 @@
   python -I -X utf8 posttrain/sft/kaggle_job.py push  --stage score  --gen posttrain/out/bg_eval/gen_v2.jsonl [--wait]
   python -I -X utf8 posttrain/sft/kaggle_job.py status --stage build
   python -I -X utf8 posttrain/sft/kaggle_job.py fetch  --stage build  [--out posttrain/out/kaggle]
-  python -I -X utf8 posttrain/sft/kaggle_job.py push  --stage harness --wait   # smoke test harness/t2a_lib/vòng sửa
   python -I -X utf8 posttrain/sft/kaggle_job.py push  --stage pilot --pilot-n 50 --wait  # pilot dữ liệu replay
+  python -I -X utf8 posttrain/sft/kaggle_job.py upload --stage forma_export       # corpus bpy → dataset Kaggle riêng tư
+  python -I -X utf8 posttrain/sft/kaggle_job.py push  --stage forma_export --wait  # xuất corpus + pilot sang Forma
 
-Code posttrain (env/ algo/ lib/ sft/ setup_blender.sh) được nén base64 vào script kernel; kernel riêng tư, bật Internet,
-KHÔNG bật GPU. Blender cài vào /tmp trên máy Kaggle. Không cài gì vào Python của Kaggle (tránh lỗi nhị phân pyarrow).
+Code posttrain (env/ algo/ lib/ sft/ compile/ data/ ...) được nén base64 vào script kernel; kernel riêng tư, bật Internet,
+KHÔNG bật GPU. Lõi Forma: chỉ cài wasmtime (--no-deps) + tải forma.wasm lúc chạy; không cài gì khác vào Python của
+Kaggle (tránh lỗi nhị phân pyarrow).
 Giai đoạn score đọc output của kernel build (kernel_sources) và file gen.jsonl nhúng kèm.
 HF_TOKEN (tuỳ chọn): Kaggle Secret tên HF_TOKEN.
 """
@@ -29,15 +31,17 @@ from pathlib import Path
 PT = Path(__file__).resolve().parent.parent           # posttrain/
 ROOT = PT.parent
 KBASE = PT / "out" / "_kaggle_kernels"                # thư mục kernel (đã gitignore qua out/)
-DIRS = ["env", "algo", "lib", "models", "sft", "agent", "tests", "search", "data"]
-FILES = ["setup_blender.sh"]
+DIRS = ["env", "algo", "lib", "models", "sft", "agent", "tests", "search", "data", "compile"]
+SKIP_PARTS = {"__pycache__", "datasets", "_forma", "_hullyeah"}  # data/datasets = dataset thành phẩm, env/_forma|_hullyeah = wasm
 SLUGS = {"build": "t2a-pt-bgeval-build", "variants": "t2a-pt-bgeval-variants", "score": "t2a-pt-bgeval-score",
-         "harness": "t2a-pt-harness-smoke", "pilot": "t2a-pt-data-pilot", "bpy_corpus": "t2a-pt-bpy-corpus"}
-NEEDS_BLENDER = {"build": True, "variants": False, "score": True, "harness": True, "pilot": True, "bpy_corpus": True}
+         "pilot": "t2a-pt-data-pilot",
+         "forma_export": "t2a-pt-forma-export"}
+# dataset Kaggle riêng tư chứa input (tải lên bằng `upload`)
+DATASETS = {"forma_export": ("t2a-bpy-corpus-v2", "data/datasets/bpy_v2", "bpy_corpus_v2_part_*.parquet")}
 # giai đoạn nào đọc output của giai đoạn nào (kernel_sources)
 SOURCES = {"variants": ["build"], "score": ["variants", "build"]}
 # file nhỏ cần tải về máy (mạng tới Kaggle chập chờn → không tải cả target)
-FETCH_PATTERN = r"(trajectories\.jsonl|best\.jsonl|gen_bundle\.tar\.gz|build_meta\.json|probe_alpha\.json|sheet_bg\.png|bg_preview\.png|summary\.(md|json)|per_sample\.jsonl|metric_report\.json|sheet_.*\.png|gallery_.*\.png|dataset_sample\.jsonl|programs\.jsonl)$"
+FETCH_PATTERN = r"(trajectories\.jsonl|best\.jsonl|gen_bundle\.tar\.gz|build_meta\.json|probe_alpha\.json|sheet_bg\.png|bg_preview\.png|summary\.(md|json)|per_sample\.jsonl|metric_report\.json|sheet_.*\.png|gallery_.*\.png|dataset_sample\.jsonl|programs\.jsonl|bpy_corpus_v2_part_\d+\.parquet|(corpus|pilot)_forma_part_\d+\.parquet|\w+_report\.json|corpus_forma_rejected\.csv|system(_corpus)?\.txt)$"
 
 BOOT = r'''
 import base64, glob, io, os, subprocess, sys, tarfile, time
@@ -54,11 +58,13 @@ def sh(cmd):
     print("$", cmd, flush=True)
     return subprocess.run(cmd, shell=True, cwd=P).returncode
 t0 = time.time()
-BL = ""
-if NEED_BLENDER:
-    r = subprocess.run("bash setup_blender.sh /tmp/bl | tail -1", shell=True, cwd=P, capture_output=True, text=True)
-    BL = r.stdout.strip()
-    print("BLENDER", BL, "rc", r.returncode, r.stderr[-800:], f"{time.time()-t0:.0f}s", flush=True)
+# lõi Forma: chỉ cần wasmtime (wheel tự chứa, --no-deps: không đụng numpy/pyarrow của Kaggle) + forma.wasm và
+# hullyeah.wasm (kiểm tra lỗi hình học) tải lúc chạy
+r0 = (sh(f"{sys.executable} -m pip install -q --no-deps wasmtime") | sh(f"{sys.executable} -u env/forma.py --fetch")
+      | sh(f"{sys.executable} -u env/hullyeah.py --fetch"))
+print("FORMA_SETUP rc", r0, f"{time.time()-t0:.0f}s", flush=True)
+if r0:
+    print("STAGE_RC 1 (không cài được wasmtime / không tải được forma.wasm, hullyeah.wasm)", flush=True); sys.exit(1)
 NCPU = os.cpu_count() or 4
 print("CPU", NCPU, flush=True)
 rc = 0
@@ -77,7 +83,7 @@ def find_input(name):
 
 STAGE_BUILD = r'''
 rc |= sh(f"{sys.executable} -u sft/build_eval.py probe --out {OUT}/bg_eval --k 8")
-rc |= sh(f"{sys.executable} -u sft/build_eval.py bgrobust --blender {BL} --out {OUT}/bg_eval --n {N} --per-cat {PER_CAT} "
+rc |= sh(f"{sys.executable} -u sft/build_eval.py bgrobust --out {OUT}/bg_eval --n {N} --per-cat {PER_CAT} "
          f"--workers {NCPU} --res 448 --samples {SAMPLES}")
 sh(f"rm -rf {OUT}/bg_eval/_work")
 if rc == 0:
@@ -107,22 +113,15 @@ sh(f"mkdir -p {root} && cp -r {src}/targets {src}/variants {src}/tasks_bg.jsonl 
 sh(f"cp {src}/gt.jsonl {root}/ 2>/dev/null; true")
 geo = f"--target-geo {root}/gt.jsonl" if os.path.exists(f"{root}/gt.jsonl") else ""
 print("target-geo:", geo or "KHÔNG có gt.jsonl → bỏ normal consistency", flush=True)
-rc |= sh(f"{sys.executable} -u sft/eval_bg.py score --root {root} --gen {P}/gen.jsonl --blender {BL} "
+rc |= sh(f"{sys.executable} -u sft/eval_bg.py score --root {root} --gen {P}/gen.jsonl "
          f"--out {OUT}/score_{TAG} --workers {NCPU} --res 256 --samples 8 {geo}")
 sh(f"rm -rf {root}/targets {root}/variants {OUT}/score_{TAG}/_work")
 print("STAGE_RC", rc, f"{time.time()-t0:.0f}s", flush=True)
 '''
 
-STAGE_HARNESS = r'''
-rc |= sh(f"{sys.executable} -u tests/smoke_pool.py --blender {BL} --workers 3")
-rc |= sh(f"{sys.executable} -u tests/smoke_agent.py --blender {BL} --out {OUT}/harness --workers {NCPU}")
-sh(f"rm -rf {OUT}/harness/_work {OUT}/harness/targets {OUT}/harness/targets_maps {OUT}/harness/agent/render out")
-print("STAGE_RC", rc, f"{time.time()-t0:.0f}s", flush=True)
-'''
-
 # pilot dữ liệu replay (data/replay.py): render tạm ở /tmp; dữ liệu đầy đủ gói vào pilot_data.tar (tải bằng --all-files)
 STAGE_PILOT = r'''
-rc |= sh(f"{sys.executable} -u data/replay.py --blender {BL} --out {OUT}/pilot --work /tmp/pilot_work "
+rc |= sh(f"{sys.executable} -u data/replay.py --no-sem --out {OUT}/pilot --work /tmp/pilot_work "
          f"--workers {NCPU} --n-per-cat {PILOT_N}")
 names = [n for n in ("dataset.jsonl", "images", "system.txt", "programs.jsonl") if os.path.exists(f"{OUT}/pilot/{n}")]
 sh(f"cd {OUT}/pilot && tar cf {OUT}/pilot_data.tar {' '.join(names)} && rm -rf images dataset.jsonl")
@@ -131,18 +130,70 @@ print("PILOT_TAR", os.path.getsize(f"{OUT}/pilot_data.tar") // 1024 if os.path.e
 print("STAGE_RC", rc, f"{time.time()-t0:.0f}s", flush=True)
 '''
 
-# corpus bpy đa nguồn ngoài HF + 3DCodeData RGBA sạch + creatures (data/build_bpy_corpus.py)
-STAGE_BPY_CORPUS = r'''
-sh("which 7z >/dev/null 2>&1 || (apt-get update -qq && apt-get install -qq -y p7zip-full >/dev/null 2>&1) || true")
-rc |= sh(f"{sys.executable} -u data/build_bpy_corpus.py --blender {BL} --out {OUT}/bpy_corpus --work /tmp/bpy_work "
-         f"--workers {NCPU}")
-names = [n for n in ("dataset.jsonl", "images") if os.path.exists(f"{OUT}/bpy_corpus/{n}")]
-if names:
-    sh(f"cd {OUT}/bpy_corpus && tar cf {OUT}/bpy_corpus_data.tar {' '.join(names)} && rm -rf images dataset.jsonl")
-print("BPY_CORPUS_TAR", os.path.getsize(f"{OUT}/bpy_corpus_data.tar") // 1024 if os.path.exists(f"{OUT}/bpy_corpus_data.tar") else -1,
-      "KB", flush=True)
+
+# bộ SFT đã xử lý (bpy / t2a_lib / creature_lib) → Forma (data/export_forma.py). Corpus từ dataset riêng tư (upload),
+# nhãn pilot nhúng trong payload (pilot_src/). Chỉ cài wasmtime (wheel tự chứa, --no-deps: không đụng numpy/pyarrow).
+STAGE_FORMA_EXPORT = r'''
+sh(f"{sys.executable} -c 'import numba; print(\"numba\", numba.__version__)' || echo 'không có numba → raster numpy'")
+src = find_input("bpy_corpus_v2_part_000.parquet")
+if not src:
+    print("STAGE_RC 1 (không thấy dataset corpus trong /kaggle/input)", flush=True); sys.exit(1)
+if rc == 0 and DO_CORPUS:
+    rc |= sh(f"{sys.executable} -u -X utf8 data/export_forma.py corpus --src {src} --out {OUT}/forma --workers {NCPU}")
+if rc == 0 and DO_PILOT:
+    rc |= sh(f"{sys.executable} -u -X utf8 data/export_forma.py pilot --src {P}/pilot_src --out {OUT}/forma "
+             f"--work /tmp/pilot_replay --workers {NCPU}")
+    sh(f"cp /tmp/pilot_replay/summary.md {OUT}/forma/pilot_summary.md 2>/dev/null; "
+       f"cp /tmp/pilot_replay/system.txt {OUT}/forma/system.txt 2>/dev/null; "
+       f"cp /tmp/pilot_replay/sheet_*.png /tmp/pilot_replay/gallery_*.png {OUT}/forma/ 2>/dev/null; true")
+print("FORMA_EXPORT", sorted(os.listdir(f"{OUT}/forma")) if os.path.isdir(f"{OUT}/forma") else [], flush=True)
 print("STAGE_RC", rc, f"{time.time()-t0:.0f}s", flush=True)
 '''
+
+
+def pilot_labels_parquet(src_dir: Path) -> bytes:
+    """Chỉ cột nhãn của pilot_v2 (không ảnh) — đủ cho replay --from-parquet, nhỏ để nhúng vào payload."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    files = sorted(src_dir.glob("pilot_v2_part_*.parquet"))
+    if not files:
+        sys.exit(f"không thấy pilot_v2_part_*.parquet trong {src_dir}")
+    cols = ["task", "turn", "kind", "target", "category", "license"]
+    t = pa.concat_tables([pq.read_table(f, columns=cols) for f in files])
+    buf = io.BytesIO()
+    pq.write_table(t, buf, compression="zstd")
+    return buf.getvalue()
+
+
+def cmd_upload(a):
+    """Tạo (hoặc thêm phiên bản) dataset Kaggle RIÊNG TƯ chứa input của stage."""
+    if a.stage not in DATASETS:
+        sys.exit(f"stage {a.stage} không cần dataset")
+    import shutil
+    name, rel, pat = DATASETS[a.stage]
+    user = kaggle_user()
+    files = sorted((PT / rel).glob(pat))
+    if not files:
+        sys.exit(f"không thấy {pat} trong {PT / rel}")
+    ddir = KBASE / f"ds_{name}"
+    shutil.rmtree(ddir, ignore_errors=True)
+    ddir.mkdir(parents=True)
+    for f in files:
+        shutil.copy2(f, ddir / f.name)
+    (ddir / "dataset-metadata.json").write_text(json.dumps(
+        {"title": name, "id": f"{user}/{name}", "licenses": [{"name": "other"}]}, indent=2), encoding="utf-8")
+    exists = run(["kaggle", "datasets", "status", f"{user}/{name}"]).returncode == 0
+    cmd = (["kaggle", "datasets", "version", "-p", str(ddir), "-m", "cập nhật", "-r", "skip"] if exists else
+           ["kaggle", "datasets", "create", "-p", str(ddir), "-r", "skip"])   # mặc định riêng tư (không --public)
+    for attempt in range(4):
+        r = run(cmd)
+        print(r.stdout.strip()[-800:])
+        if r.returncode == 0:
+            break
+        time.sleep(20 * (attempt + 1))
+    else:
+        sys.exit(1)
+    print(f"dataset riêng tư {user}/{name}: {len(files)} file, {sum(f.stat().st_size for f in files) // 2**20} MB")
 
 
 def run(cmd):
@@ -166,10 +217,8 @@ def payload(extra: dict[str, bytes]) -> str:
             tf.addfile(ti, io.BytesIO(data))
         for d in DIRS:
             for f in sorted((PT / d).rglob("*")):
-                if f.is_file() and "__pycache__" not in f.parts and f.suffix in (".py", ".json", ".txt", ".md"):
+                if f.is_file() and not SKIP_PARTS & set(f.parts) and f.suffix in (".py", ".json", ".txt", ".md"):
                     add(f.relative_to(PT).as_posix(), f.read_bytes().replace(b"\r\n", b"\n"))
-        for f in FILES:
-            add(f, (PT / f).read_bytes().replace(b"\r\n", b"\n"))
         for k, v in extra.items():
             add(k, v)
     return base64.b64encode(buf.getvalue()).decode()
@@ -182,12 +231,11 @@ def cmd_push(a):
     srcs = [f"{user}/{SLUGS[s]}" for s in (a.sources.split(",") if a.sources else SOURCES.get(a.stage, []))]
     if a.stage == "build":
         body = f"N = {a.n}\nPER_CAT = {a.per_cat}\nSAMPLES = {a.samples}\n" + STAGE_BUILD
-    elif a.stage == "harness":
-        body = STAGE_HARNESS
     elif a.stage == "pilot":
         body = f"PILOT_N = {a.pilot_n}\n" + STAGE_PILOT
-    elif a.stage == "bpy_corpus":
-        body = STAGE_BPY_CORPUS
+    elif a.stage == "forma_export":
+        extra["pilot_src/pilot_v2_part_000.parquet"] = pilot_labels_parquet(PT / DATASETS[a.stage][1])
+        body = f"DO_CORPUS = {a.what in ('corpus', 'all')}\nDO_PILOT = {a.what in ('pilot', 'all')}\n" + STAGE_FORMA_EXPORT
     elif a.stage == "variants":
         body = f"N = {a.n}\nPER_CAT = {a.per_cat}\n" + STAGE_VARIANTS
     else:
@@ -196,14 +244,15 @@ def cmd_push(a):
         extra["gen.jsonl"] = Path(a.gen).read_bytes()
         tag = a.tag or Path(a.gen).stem
         body = f"TAG = {tag!r}\n" + STAGE_SCORE
+    ds = [f"{user}/{DATASETS[a.stage][0]}"] if a.stage in DATASETS else []
     kdir = KBASE / slug
     kdir.mkdir(parents=True, exist_ok=True)
-    head = f"PAYLOAD = {payload(extra)!r}\nNEED_BLENDER = {NEEDS_BLENDER[a.stage]}\n"
+    head = f"PAYLOAD = {payload(extra)!r}\n"
     (kdir / "script.py").write_text(head + BOOT + body, encoding="utf-8")
     (kdir / "kernel-metadata.json").write_text(json.dumps({
         "id": f"{user}/{slug}", "title": slug, "code_file": "script.py", "language": "python",
         "kernel_type": "script", "is_private": True, "enable_gpu": False, "enable_tpu": False,
-        "enable_internet": True, "dataset_sources": [], "competition_sources": [], "kernel_sources": srcs},
+        "enable_internet": True, "dataset_sources": ds, "competition_sources": [], "kernel_sources": srcs},
         indent=2), encoding="utf-8")
     for attempt in range(4):  # mạng tới api.kaggle.com hay timeout → thử lại
         r = run(["kaggle", "kernels", "push", "-p", str(kdir)])
@@ -260,7 +309,7 @@ def cmd_fetch(a):
     logs = run(["kaggle", "kernels", "logs", f"{kaggle_user()}/{SLUGS[a.stage]}"])
     (out / "kernel_log.txt").write_text(logs.stdout, encoding="utf-8")
     tail = [ln for ln in logs.stdout.splitlines() if any(k in ln for k in ("STAGE_RC", "BUILD_DONE", "BUNDLE", "PROBE",
-                                                                             "SCORE_DONE", "PILOT", "BPY_CORPUS", "Error", "WARN"))]
+                                                                             "SCORE_DONE", "PILOT", "BPY_CORPUS", "FORMA", "Error", "WARN"))]
     print("\n".join(tail[-15:]))
     for sm in list(out.rglob("summary.md")) + list(out.rglob("build_meta.json")) + list(out.rglob("probe_alpha.json")):
         print(f"--- {sm.relative_to(out)}\n{sm.read_text(encoding='utf-8')[:3000]}")
@@ -269,7 +318,7 @@ def cmd_fetch(a):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("cmd", choices=["push", "status", "wait", "fetch"])
+    p.add_argument("cmd", choices=["push", "status", "wait", "fetch", "upload"])
     p.add_argument("--stage", choices=list(SLUGS), required=True)
     p.add_argument("--sources", default="", help="ghi đè kernel_sources, vd 'build' (tên stage, cách nhau dấu phẩy)")
     p.add_argument("--all-files", action="store_true", help="fetch: tải toàn bộ output (mặc định chỉ file nhỏ)")
@@ -280,10 +329,11 @@ def main():
     p.add_argument("--gen", default="")
     p.add_argument("--tag", default="")
     p.add_argument("--wait", action="store_true")
+    p.add_argument("--what", choices=["corpus", "pilot", "all"], default="all", help="forma_export: phần cần xuất")
     p.add_argument("--timeout-min", type=float, default=720)
     p.add_argument("--out", default="posttrain/out/kaggle")
     a = p.parse_args()
-    {"push": cmd_push, "status": cmd_status, "wait": cmd_wait, "fetch": cmd_fetch}[a.cmd](a)
+    {"push": cmd_push, "status": cmd_status, "wait": cmd_wait, "fetch": cmd_fetch, "upload": cmd_upload}[a.cmd](a)
 
 
 if __name__ == "__main__":

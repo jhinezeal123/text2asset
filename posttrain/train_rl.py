@@ -11,8 +11,8 @@ Loss: --loss cispo|gspo|dapo|drgrpo|grpo; advantage nhóm --adv drgrpo|grpo|rloo
 Chọn task: hard-example mining — ưu tiên task có phương sai reward cao (đang học được), giảm task đã giải/vô vọng.
 
 Ví dụ (A100 80GB):
-  python train_rl.py --model tencent/Youtu-VL-4B-Instruct --sft-adapter /ckpt/sft_replay --tasks data/targets/tasks.jsonl \
-      --blender /opt/blender/blender --out runs/rl1 --backend hf --with-lib --phases rl:400 --group 8 --prompts 4
+  python train_rl.py --model allenai/Molmo3-4B --sft-adapter /ckpt/sft_replay --tasks data/targets/tasks.jsonl \
+      --out runs/rl1 --backend hf --with-lib --phases rl:400 --group 8 --prompts 4
 """
 from __future__ import annotations
 
@@ -37,15 +37,17 @@ from algo.losses import (LossConfig, group_advantages, opd_advantage, policy_los
 from algo.prompting import (clean_code, configure_vision_processor, load_images, make_msgs,  # noqa: E402
                             render_template, system_prompt)
 from algo.rewarder import Rewarder  # noqa: E402
-from env.pool import BlenderPool  # noqa: E402
+from env.pool import HarnessPool  # noqa: E402
 from env.reward import RewardConfig  # noqa: E402
 from algo.code_style import summarize_styles  # noqa: E402
-from models.youtu_vl import (  # noqa: E402
+from models.molmo3 import (  # noqa: E402
+    DEFAULT_MAX_CROPS,
     DEFAULT_MODEL,
-    is_youtu_vl,
+    is_molmo3,
     load_vlm,
     lora_target_regex as _shared_lora_target_regex,
     prepare_processor_inputs,
+    save_molmo3_processor,
 )
 
 
@@ -111,7 +113,7 @@ def parse_phases(spec):
 
 # ------------------------------------------------------------------------------------------------ model
 def lora_target_regex(model):
-    """Mọi nn.Linear của phần ngôn ngữ (bỏ siglip2/vision tower/merger/lm_head)."""
+    """Mọi nn.Linear của phần ngôn ngữ (bỏ vit/vision tower/connector/grounding/lm_head)."""
     return _shared_lora_target_regex(model, include_projector=False)
 
 
@@ -127,6 +129,7 @@ def load_policy(a):
         patch_for_train=True,
         omit_logits_when_labels=False,
         img_tokens=a.img_tokens,
+        max_crops=a.max_crops,
     )
     model.to(a.device)
     merged_dir = None
@@ -135,7 +138,7 @@ def load_policy(a):
         if not os.path.exists(os.path.join(merged_dir, "config.json")):
             log("lưu base đã merge cho vLLM →", merged_dir)
             model.save_pretrained(merged_dir, safe_serialization=True)
-            processor.save_pretrained(merged_dir)
+            save_molmo3_processor(processor, merged_dir)
     if a.resume and os.path.exists(os.path.join(a.out, "adapter_last", "adapter_config.json")):
         model = PeftModel.from_pretrained(model, os.path.join(a.out, "adapter_last"), is_trainable=True)
     else:
@@ -162,10 +165,11 @@ class Teacher:
             patch_for_train=True,
             omit_logits_when_labels=False,
             img_tokens=a.img_tokens,
+            max_crops=a.max_crops,
         )
         self.model.eval()
         tt = self.processor.tokenizer
-        probe = "import bpy\nfor i in range(3):\n    bpy.ops.mesh.primitive_cube_add(size=0.5)  # ✓ 日本\n"
+        probe = "# @part body\nbody = box(1, 2, 0.5, at=(0, 0, 0.25)) | bevel(sharp, 0.05) | color(0.9, 0.2, 0.1)  # ✓ 日本\n"
         if tt(probe)["input_ids"] != student_tok(probe)["input_ids"] or len(tt) != len(student_tok):
             raise SystemExit("teacher và student khác tokenizer → OPD theo token không hợp lệ")
         if not a.teacher_4bit:
@@ -174,7 +178,7 @@ class Teacher:
 
     @torch.no_grad()
     def logprobs(self, task, imgs, comp_ids, comp_mask, a):
-        msgs = make_msgs(system_prompt(a.sys_base, task["with_lib"]) + self.sys_extra,
+        msgs = make_msgs(system_prompt(a.sys_base, False) + self.sys_extra,
                          [os.path.basename(p) for p in task["images"]], len(imgs))
         text = render_template(self.processor, msgs, True)
         return seq_logprobs(self.model, self.processor, text, imgs, comp_ids, comp_mask, a, grad=False)
@@ -207,7 +211,7 @@ class HFGen:
     @torch.no_grad()
     def generate(self, prompt_text, imgs, n, temperature, step):
         a, tok = self.a, self.processor.tokenizer
-        if n > 1 and is_youtu_vl(self.model):
+        if n > 1 and is_molmo3(self.model):
             enc = prepare_processor_inputs(
                 self.processor,
                 [prompt_text] * n,
@@ -231,10 +235,11 @@ class HFGen:
         with torch.autocast("cuda", dtype=a.dtype, enabled=a.device.startswith("cuda")):
             out = self.model.generate(**enc, **kw)
         self.model.train()
+        seqs = out.sequences if hasattr(out, "sequences") else out
         P = enc["input_ids"].shape[1]
         res = []
         eos = {tok.eos_token_id, tok.pad_token_id} - {None}
-        for row in out[:, P:].tolist():
+        for row in seqs[:, P:].tolist():
             ids = []
             for t in row:
                 ids.append(t)
@@ -302,10 +307,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--sft-adapter", default="")
-    ap.add_argument("--system-prompt", required=True, help="file image_to_3d_system_prompt.txt (cùng bản dùng lúc SFT)")
+    ap.add_argument("--system-prompt", required=True, help="sft/prompts/image_to_forma_system_prompt.txt (cùng bản dùng lúc SFT)")
     ap.add_argument("--tasks", nargs="+", required=True)
     ap.add_argument("--eval-tasks", nargs="*", default=[])
-    ap.add_argument("--blender", required=True)
+    ap.add_argument("--blender", default=None, help="bỏ qua (lõi Forma không cần Blender)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--with-lib", action="store_true", help="mặc định cho task không ghi with_lib")
     ap.add_argument("--phases", default="rl:300")
@@ -334,6 +339,7 @@ def main():
     ap.add_argument("--micro-bsz", type=int, default=1)
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--img-tokens", type=int, default=280)
+    ap.add_argument("--max-crops", type=int, default=DEFAULT_MAX_CROPS)
     ap.add_argument("--logit-chunk", type=int, default=1024)
     ap.add_argument("--grad-ckpt", action="store_true", default=True)
     ap.add_argument("--attn", default="sdpa")
@@ -384,14 +390,14 @@ def main():
     metrics_f = open(os.path.join(a.out, "metrics.jsonl"), "a", encoding="utf-8")
     samples_f = open(os.path.join(a.out, "samples.jsonl"), "a", encoding="utf-8")
 
-    pool = BlenderPool(a.blender, workers=a.workers, work_dir=os.path.join(a.out, "render"),
+    pool = HarnessPool(workers=a.workers, work_dir=os.path.join(a.out, "render"),
                        default_timeout=90)
     rewarder = Rewarder(pool, rcfg, os.path.join(a.out, "render"), device=a.device, res=a.render_res,
                         samples=a.render_samples)
 
     def prompt_for(task):
         imgs = load_images(task["images"])
-        msgs = make_msgs(system_prompt(a.sys_base, task["with_lib"]), [os.path.basename(p) for p in task["images"]],
+        msgs = make_msgs(system_prompt(a.sys_base, False), [os.path.basename(p) for p in task["images"]],
                          len(imgs))
         return render_template(processor, msgs, True), imgs
 
