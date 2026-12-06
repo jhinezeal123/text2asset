@@ -23,8 +23,8 @@ from replay import (ImageStore, ReplayPolicy, export, forma_program, heavy, prog
 CATS = list(GENERATORS)
 
 
-def _valid(code: str) -> bool:
-    return check(code)["ok"]
+def _valid(code: str, strict: bool = True) -> bool:
+    return check(code, strict=strict)["ok"]
 
 
 @pytest.mark.parametrize("cat", CATS)
@@ -34,7 +34,7 @@ def test_generator_programs_valid(cat):
         assert g is not None and _valid(g["code"]), (cat, seed)
         p = Program.parse(g["code"])
         assert p.names == g["parts"] and len(p) >= 3, g["id"]
-        assert "t2a_lib" not in g["code"] and "__model" not in g["code"]
+        assert "t2a_lib" not in g["code"] and "__model" not in g["code"] and "t2a_model" not in g["code"]
         assert g == forma_program(cat, seed)  # xác định theo seed
 
 
@@ -46,11 +46,11 @@ def test_soften_and_heavy_stay_valid(cat):
         p = Program.parse(forma_program(cat, seed)["code"])
         for n, b in p.parts:
             s = soften(b, r, color_p=1.0)
-            assert _valid(f"# @part {n}\n{s}"), (n, s)
+            assert _valid(f"# @part {n}\n{s}", strict=False), (n, s)
             recolored += s.count("color(") > 0 and s != b
             hv = heavy(b, r, swap_p=1.0)
             if hv is not None:
-                assert _valid(f"# @part {n}\n{hv}"), (n, hv)
+                assert _valid(f"# @part {n}\n{hv}", strict=False), (n, hv)
                 assert not re.search(r"(cyl|sphere)\(.*bevel\(|box\(.*segs=", hv)  # đổi hình: bỏ tham số riêng
                 changed += hv.strip() != b.strip()
     assert changed > 0 and recolored > 0

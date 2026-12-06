@@ -939,15 +939,15 @@ def load_vlm(
         "attn_implementation": resolved_attn,
         "token": token,
     }
-    loader_cls = AutoModelForImageTextToText or AutoModelForCausalLM
-    try:
-        sig = inspect.signature(loader_cls.from_pretrained)
-        if "dtype" in sig.parameters:
-            load_kw["dtype"] = dt
-        else:
-            load_kw["torch_dtype"] = dt
-    except Exception:
-        load_kw["dtype"] = dt
+    use_dtype_kw = is_m3
+    if not use_dtype_kw:
+        try:
+            from transformers import PreTrainedModel
+
+            use_dtype_kw = "dtype" in inspect.signature(PreTrainedModel.from_pretrained).parameters
+        except Exception:
+            use_dtype_kw = True
+    load_kw["dtype" if use_dtype_kw else "torch_dtype"] = dt
 
     if device_map is not None:
         load_kw["device_map"] = device_map

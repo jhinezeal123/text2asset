@@ -23,9 +23,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-VERSION = "0.4.2"
+VERSION = "0.4.5"
 TARBALL = f"https://registry.npmjs.org/forma-3d/-/forma-3d-{VERSION}.tgz"
-WASM_SHA256 = "e8067cec8dc7b6d1c41dda2db903fdb076eae0801187beab86d3ae6ff774aeaa"
+WASM_SHA256 = "a07b19d11c4f038198c7e8f1292bda5ead1aad09ec716907d068362d560a18a9"
 HERE = os.path.dirname(os.path.abspath(__file__))
 WASM_DIR = os.path.join(HERE, "_forma")
 WASM_PATH = os.path.join(WASM_DIR, f"forma-{VERSION}.wasm")

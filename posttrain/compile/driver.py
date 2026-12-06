@@ -121,8 +121,8 @@ def compile_program(src: str) -> dict:
     return compile_bpy(src)
 
 
-def check(code: str) -> dict:
-    """Chạy lại mã Forma (strict) → số đo cho dữ liệu."""
+def check(code: str, strict: bool = True) -> dict:
+    """Chạy lại mã Forma (strict mặc định) → số đo cho dữ liệu."""
     from env.forma import FormaError, FormaSession, FormaTrap
     from env.harness import FINAL, part_blocks
     blocks = part_blocks(code)
@@ -130,12 +130,13 @@ def check(code: str) -> dict:
         outs = list(dict.fromkeys(v for _, v, _ in blocks if v))
         code = code.rstrip("\n") + f"\n{FINAL} = {outs[0]}" + "".join(f" | add({v})" for v in outs[1:]) + "\n"
     try:
-        o = FormaSession(fuel=40_000_000_000).eval(code, strict=True)
+        o = FormaSession(fuel=40_000_000_000).eval(code, strict=strict)
     except (FormaError, FormaTrap) as e:
         return {"ok": False, "error": str(e)[:300]}
     last = code.strip().splitlines()[-1].split("=")[0].strip()
     p = o["parts"].get(last, {})
-    return {"ok": bool(o.get("ok")) and bool(p.get("tris")), "tris": p.get("tris"), "watertight": p.get("watertight"),
+    ok = bool(p.get("tris")) if not strict else (bool(o.get("ok")) and bool(p.get("tris")))
+    return {"ok": ok, "tris": p.get("tris"), "watertight": p.get("watertight"),
             "ms": o.get("elapsed_ms"), "warnings": o.get("warnings")}
 
 

@@ -333,6 +333,67 @@ def color_op(rgb, mat: str = "plastic") -> str:
     return f"color{c}"
 
 
+def _split_union_terms(expr: str) -> list[str] | None:
+    """Split pure top-level `a | add(b) | add(c)` chains so bbox() avoids evaluating multi-part CSGs."""
+    stages, buf, depth, quote, esc = [], [], 0, "", False
+    for ch in expr:
+        if esc:
+            esc = False
+        elif quote:
+            if ch == "\\":
+                esc = True
+            elif ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif ch == "|" and depth == 0:
+            stages.append("".join(buf).strip())
+            buf = []
+            continue
+        buf.append(ch)
+    if quote or depth != 0:
+        return None
+    stages.append("".join(buf).strip())
+    if len(stages) <= 1 or not stages[0]:
+        return None
+    inners = []
+    for st in stages[1:]:
+        if not (st.startswith("add(") and st.endswith(")")):
+            return None
+        inner = st[4:-1].strip()
+        if not inner:
+            return None
+        d, q, e = 0, "", False
+        for c in inner:
+            if e:
+                e = False
+            elif q:
+                if c == "\\":
+                    e = True
+                elif c == q:
+                    q = ""
+            elif c in ("'", '"'):
+                q = c
+            elif c in "([{":
+                d += 1
+            elif c in ")]}":
+                d -= 1
+                if d < 0:
+                    return None
+            elif c == "," and d == 0:
+                return None
+        if q or d != 0:
+            return None
+        inners.append(inner)
+    return [stages[0], *inners]
+
+
 class Context:
     """Trạng thái một lần biên dịch: danh sách hình theo thứ tự, bộ phận hiện tại, phiên Forma để đo hộp bao."""
 
@@ -368,12 +429,17 @@ class Context:
         """(lo, hi) np.array của biểu thức, đo bằng lõi Forma (không strict: chỉ cần hình)."""
         if expr in self._bb_cache:
             return self._bb_cache[expr]
+        if terms := _split_union_terms(expr):
+            bbs = [self.bbox(t) for t in terms]
+            r = (np.min([b[0] for b in bbs], axis=0), np.max([b[1] for b in bbs], axis=0))
+            self._bb_cache[expr] = r
+            return r
         from env.forma import FormaError, FormaTrap
         s = self.session()
         self._nq += 1
         try:
-            o = s.eval(f"__q = {expr}", strict=False)
-            inv = o["parts"].get("__q") or {}
+            o = s.eval(f"t2a_q = {expr}", strict=False)
+            inv = o["parts"].get("t2a_q") or {}
         except (FormaError, FormaTrap) as e:
             self._sess = None
             raise CompileError(f"Forma không dựng được hình: {str(e)[:200]}") from None
@@ -422,7 +488,7 @@ class Context:
             m = re.fullmatch(r"align_z0\(([-\d.e]+)\)", op)
             if not m:
                 raise CompileError(f"op toàn cục {op} chưa ghi được theo bộ phận")
-            lo = min(self.bbox(e)[0][2] for _, e in blocks)     # hộp bao của hợp = hợp các hộp bao
+            lo = min(self.bbox(s.expr)[0][2] for s in self.shapes if not s.dropped)     # hộp bao của hợp = hợp các hộp bao
             dz = float(m.group(1)) - lo
             if abs(dz) > 1e-4:
                 tail += f" | move(0, 0, {F(dz, 4)})"

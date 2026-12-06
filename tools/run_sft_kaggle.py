@@ -43,63 +43,6 @@ def kaggle_user() -> str:
     return json.loads((Path.home() / ".kaggle" / "kaggle.json").read_text(encoding="utf-8"))["username"]
 
 
-def _download_ckpt36_from_drive(cache_dir: Path) -> Path:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    sess, token = gd.get_creds()
-    folder_id = gd.ensure_folder(sess, DRIVE_FOLDER)
-    items = gd.list_ckpts(sess, folder_id)
-    if not items:
-        raise RuntimeError(f"No checkpoint-*.tar found in Drive folder {DRIVE_FOLDER}")
-    target = next((it for it in items if it["name"] == "checkpoint-36.tar"), items[-1])
-    tar_path = cache_dir / target["name"]
-    expected_sz = int(target["size"])
-    if not (tar_path.exists() and tar_path.stat().st_size == expected_sz):
-        print(f"Downloading {target['name']} ({expected_sz / 1e6:.1f} MB) from Google Drive...", flush=True)
-        with sess.get(
-            f"https://www.googleapis.com/drive/v3/files/{target['id']}",
-            params={"alt": "media"},
-            headers={"Authorization": f"Bearer {token}", "X-Goog-User-Project": gd.QUOTA_PROJECT},
-            stream=True,
-            timeout=300,
-        ) as r:
-            r.raise_for_status()
-            with open(tar_path, "wb") as f:
-                for ch in r.iter_content(chunk_size=16 << 20):
-                    if ch:
-                        f.write(ch)
-        if tar_path.stat().st_size != expected_sz:
-            raise RuntimeError(f"Size mismatch for {tar_path}: {tar_path.stat().st_size} != {expected_sz}")
-    else:
-        print(f"Reusing cached {tar_path} ({expected_sz / 1e6:.1f} MB)", flush=True)
-    return tar_path
-
-
-def _pack_slim_adapter_tar(src_tar: Path, dst_tar: Path) -> None:
-    wanted_names = {"adapter_model.safetensors", "adapter_model.bin", "adapter_config.json", "trainer_state.json"}
-    kept = []
-    with tarfile.open(src_tar, "r:*") as tin, tarfile.open(dst_tar, "w") as tout:
-        for mem in tin.getmembers():
-            if not mem.isfile():
-                continue
-            bname = os.path.basename(mem.name)
-            if bname not in wanted_names:
-                continue
-            fobj = tin.extractfile(mem)
-            if fobj is None:
-                continue
-            data = fobj.read()
-            ti = tarfile.TarInfo(bname)
-            ti.size = len(data)
-            ti.mode = 0o644
-            tout.addfile(ti, io.BytesIO(data))
-            kept.append(bname)
-    if "adapter_config.json" not in kept or not (
-        "adapter_model.safetensors" in kept or "adapter_model.bin" in kept
-    ):
-        raise RuntimeError(f"Incomplete adapter files extracted from {src_tar}: {kept}")
-    print(f"Packed slim init_ckpt36.tar ({dst_tar.stat().st_size / 1e6:.1f} MB): {kept}", flush=True)
-
-
 def cmd_upload(a) -> int:
     user = kaggle_user()
     ddir = KBASE / f"ds_{DATASET_SLUG}"
@@ -164,6 +107,7 @@ P = "/tmp/pt"
 OUT = "/kaggle/working/sft_forma_out"
 os.makedirs(P, exist_ok=True)
 os.makedirs(OUT, exist_ok=True)
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 tarfile.open(fileobj=io.BytesIO(base64.b64decode(PAYLOAD))).extractall(P)
 print("EXTRACTED posttrain to", P, "entries=", len(os.listdir(P)), flush=True)
 
@@ -186,34 +130,108 @@ try:
 except Exception as e:
     print(f"HF_TOKEN secret not present ({type(e).__name__}); public models still work", flush=True)
 
-sh(f'{sys.executable} -m pip install -q -U "transformers>=5.2" "peft>=0.18.0" "accelerate>=1.0.0" torchvision')
+sh(f'{sys.executable} -m pip install -q -U "transformers>=5.2" "peft>=0.18.0" "accelerate>=1.0.0"')
+sh(
+    f"{sys.executable} -c 'import importlib.util, subprocess, sys; "
+    f"importlib.util.find_spec(\"torchvision\") or subprocess.check_call([sys.executable, \"-m\", \"pip\", \"install\", \"-q\", \"--no-deps\", \"torchvision\"]); "
+    f"import torch, torchvision, transformers, peft, accelerate; "
+    f"print(\"versions:\", torch.__version__, torchvision.__version__, transformers.__version__, peft.__version__, accelerate.__version__)'"
+)
 sh(f"{sys.executable} -m pytest -q {P}/tests/test_molmo3.py {P}/tests/test_pipe_2gpu.py")
+subprocess.run(
+    [
+        sys.executable,
+        "-c",
+        (
+            "import sys, types, torch\n"
+            "from torch.nn.attention import SDPBackend, sdpa_kernel\n"
+            f"sys.path.insert(0, {P!r})\n"
+            "from sft.pipe_2gpu import _t2a_sdpa_attention_forward\n"
+            "mod = types.SimpleNamespace(num_key_value_groups=4)\n"
+            "q = torch.randn(1, 32, 131, 128, device='cuda:0', dtype=torch.float16)\n"
+            "k = torch.randn(1, 8, 131, 128, device='cuda:0', dtype=torch.float16)\n"
+            "v = torch.randn(1, 8, 131, 128, device='cuda:0', dtype=torch.float16)\n"
+            "m = torch.tril(torch.ones(1, 1, 131, 131, dtype=torch.bool, device='cuda:0'))\n"
+            "with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):\n"
+            "    out, _ = _t2a_sdpa_attention_forward(mod, q, k, v, m, scaling=128**-0.5)\n"
+            "print('T4_EFFICIENT_SDPA_GQA_OK', tuple(out.shape), flush=True)\n"
+        ),
+    ],
+    cwd=P,
+    check=True,
+)
+subprocess.run(
+    [
+        sys.executable,
+        "-c",
+        (
+            "import tempfile, torch\n"
+            "p0 = torch.nn.Parameter(torch.randn(16, 16, device='cuda:0', dtype=torch.float32))\n"
+            "p1 = torch.nn.Parameter(torch.randn(16, 16, device='cuda:1', dtype=torch.float32))\n"
+            "try:\n"
+            "    opt1 = torch.optim.AdamW([p0, p1], lr=6e-5, fused=True)\n"
+            "    used_fused = True\n"
+            "except Exception:\n"
+            "    opt1 = torch.optim.AdamW([p0, p1], lr=6e-5)\n"
+            "    used_fused = False\n"
+            "sc1 = torch.amp.GradScaler('cuda', enabled=True)\n"
+            "sc1.scale((p0.float().sum() + p1.float().sum().to('cuda:0'))).backward()\n"
+            "sc1.unscale_(opt1); sc1.step(opt1); sc1.update()\n"
+            "with tempfile.NamedTemporaryFile() as tf:\n"
+            "    torch.save({'opt': opt1.state_dict(), 'sc': sc1.state_dict()}, tf.name)\n"
+            "    opt2 = torch.optim.AdamW([p0, p1], lr=6e-5, fused=used_fused)\n"
+            "    sc2 = torch.amp.GradScaler('cuda', enabled=True)\n"
+            "    st = torch.load(tf.name, map_location='cpu', weights_only=False)\n"
+            "    opt2.load_state_dict(st['opt']); sc2.load_state_dict(st['sc'])\n"
+            "opt2.zero_grad(set_to_none=True)\n"
+            "sc2.scale((p0.float().sum() + p1.float().sum().to('cuda:0'))).backward()\n"
+            "sc2.unscale_(opt2); sc2.step(opt2); sc2.update()\n"
+            "print('T4_2GPU_FUSED_ADAMW_RESUME_OK', 'fused=' + str(used_fused), flush=True)\n"
+        ),
+    ],
+    cwd=P,
+    check=True,
+)
 
 hits = sorted(glob.glob("/kaggle/input/**/corpus_forma_part_000.parquet", recursive=True))
 assert hits, "Cannot find corpus_forma_part_000.parquet in /kaggle/input"
 DATA_DIR = os.path.dirname(hits[0])
 print("DATA_DIR =", DATA_DIR, "files =", sorted(os.listdir(DATA_DIR)), flush=True)
 
-sh(
-    f"{sys.executable} -u {P}/sft/sft_replay.py "
-    f"--data {DATA_DIR} --model allenai/Molmo3-4B --out /tmp/sft_dryrun --work /tmp/sft_dry_work "
-    f"--img-size 378 --max-crops 1 --attn-impl sdpa "
-    f"--pipe-2gpu --pipe-split 18 --pipe-in-flight 2 "
-    f"--lr 6e-5 --rank 64 --alpha 64 --dynamic-batch "
-    f"--max-batch-tokens 4600 --max-batch-size 2 --max-batch-images 10 --eff-batch-size 16 "
-    f"--ce-chunk 256 --num-workers 2 --eval-gen 0 --dry-run"
-)
-shutil.rmtree("/tmp/sft_dryrun", ignore_errors=True)
-shutil.rmtree("/tmp/sft_dry_work", ignore_errors=True)
+if DRY_RUN_ONLY or not SKIP_DRY_RUN:
+    sh(
+        f"{sys.executable} -u {P}/sft/sft_replay.py "
+        f"--data {DATA_DIR} --model allenai/Molmo3-4B --out /tmp/sft_dryrun --work /tmp/sft_dry_work "
+        f"--img-size 378 --max-crops 1 --attn-impl sdpa "
+        f"--pipe-2gpu --pipe-split 18 --pipe-in-flight 2 "
+        f"--lr 6e-5 --rank 64 --alpha 64 --dynamic-batch "
+        f"--max-batch-tokens 4600 --max-batch-size 2 --max-batch-images 10 --eff-batch-size 16 "
+        f"--ce-chunk 256 --num-workers 2 --eval-gen 1 --dry-run"
+    )
+    shutil.rmtree("/tmp/sft_dryrun", ignore_errors=True)
+    shutil.rmtree("/tmp/sft_dry_work", ignore_errors=True)
 
 if not DRY_RUN_ONLY:
+    cand_cks = glob.glob(os.path.join(OUT, "checkpoint-*")) + glob.glob("/kaggle/input/**/checkpoint-*", recursive=True)
     res_cks = sorted(
-        glob.glob(os.path.join(OUT, "checkpoint-*")),
-        key=lambda p: int(re.sub(r"\D", "", os.path.basename(p)) or 0),
+        [
+            p
+            for p in cand_cks
+            if os.path.isdir(p)
+            and os.path.exists(os.path.join(p, "pipe_state.pt"))
+            and os.path.exists(os.path.join(p, "adapter_config.json"))
+        ],
+        key=lambda p: (int(re.sub(r"\D", "", os.path.basename(p)) or 0), p),
     )
     resume_arg = ""
-    if res_cks and os.path.exists(os.path.join(res_cks[-1], "pipe_state.pt")):
-        resume_arg = f"--resume {res_cks[-1]}"
+    if res_cks:
+        ckpt_dir = res_cks[-1]
+        print("RESUMING_FROM =", ckpt_dir, flush=True)
+        resume_arg = f"--resume {ckpt_dir}"
+    elif EXPECT_RESUME:
+        raise RuntimeError(
+            f"EXPECT_RESUME=True but no checkpoint-* with pipe_state.pt and adapter_config.json found (cands={cand_cks})"
+        )
     sh(
         f"{sys.executable} -u {P}/sft/sft_replay.py "
         f"--data {DATA_DIR} --model allenai/Molmo3-4B --out {OUT} --work /tmp/sft_work "
@@ -230,20 +248,37 @@ print("KAGGLE_SFT_DONE", flush=True)
 
 def cmd_push(a) -> int:
     user = kaggle_user()
-    kdir = KBASE / KERNEL_SLUG
+    slug = a.slug
+    kid = f"{user}/{slug}"
+    kernel_sources: list[str] = []
+    if a.resume_from_kernel:
+        src = a.resume_from_kernel.strip()
+        if "/" not in src:
+            src = f"{user}/{src}"
+        if src == kid:
+            raise ValueError(
+                f"Refusing to push over source kernel '{kid}'. Use a new --slug (e.g. {KERNEL_SLUG}-r2) so the checkpoint kernel stays intact."
+            )
+        kernel_sources.append(src)
+
+    kdir = KBASE / slug
     kdir.mkdir(parents=True, exist_ok=True)
     payload_b64 = _build_code_payload()
+    expect_resume = bool(a.resume_from_kernel)
+    skip_dry_run = bool(a.skip_dry_run or a.resume_from_kernel)
     head = (
         f"PAYLOAD = {payload_b64!r}\n"
         f"DRY_RUN_ONLY = {bool(a.dry_run_only)!r}\n"
         f"MAX_WALL_MIN = {float(a.max_wall_min)!r}\n"
+        f"EXPECT_RESUME = {expect_resume!r}\n"
+        f"SKIP_DRY_RUN = {skip_dry_run!r}\n"
     )
     (kdir / "script.py").write_text(head + REMOTE_SCRIPT, encoding="utf-8")
     (kdir / "kernel-metadata.json").write_text(
         json.dumps(
             {
-                "id": f"{user}/{KERNEL_SLUG}",
-                "title": KERNEL_SLUG,
+                "id": kid,
+                "title": slug,
                 "code_file": "script.py",
                 "language": "python",
                 "kernel_type": "script",
@@ -253,7 +288,7 @@ def cmd_push(a) -> int:
                 "enable_internet": True,
                 "dataset_sources": [f"{user}/{DATASET_SLUG}"],
                 "competition_sources": [],
-                "kernel_sources": [],
+                "kernel_sources": kernel_sources,
             },
             indent=2,
         ),
@@ -268,31 +303,32 @@ def cmd_push(a) -> int:
         time.sleep(15 * (attempt + 1))
     else:
         return 1
-    print(f"PUSHED https://www.kaggle.com/code/{user}/{KERNEL_SLUG} (NvidiaTeslaT4 x2)", flush=True)
+    print(f"PUSHED https://www.kaggle.com/code/{kid} (NvidiaTeslaT4 x2)", flush=True)
     return 0
 
 
-def cmd_status(_a) -> int:
+def cmd_status(a) -> int:
     user = kaggle_user()
-    r = _run(["kaggle", "kernels", "status", f"{user}/{KERNEL_SLUG}"])
+    r = _run(["kaggle", "kernels", "status", f"{user}/{a.slug}"])
     print(r.stdout.strip(), flush=True)
     return r.returncode
 
 
-def cmd_logs(_a) -> int:
+def cmd_logs(a) -> int:
     user = kaggle_user()
-    r = _run(["kaggle", "kernels", "logs", f"{user}/{KERNEL_SLUG}"])
+    r = _run(["kaggle", "kernels", "logs", f"{user}/{a.slug}"])
     print(r.stdout[-4000:], flush=True)
     return r.returncode
 
 
 def cmd_fetch(a) -> int:
     user = kaggle_user()
+    kid = f"{user}/{a.slug}"
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    r = _run(["kaggle", "kernels", "output", f"{user}/{KERNEL_SLUG}", "-p", str(out), "-o", "--page-size", "200"])
+    r = _run(["kaggle", "kernels", "output", kid, "-p", str(out), "-o", "--page-size", "200"])
     print(r.stdout.strip()[-1200:], flush=True)
-    logs = _run(["kaggle", "kernels", "logs", f"{user}/{KERNEL_SLUG}"])
+    logs = _run(["kaggle", "kernels", "logs", kid])
     (out / "kernel_log.txt").write_text(logs.stdout, encoding="utf-8")
     print(f"Saved logs + outputs -> {out}", flush=True)
     return r.returncode
@@ -305,12 +341,18 @@ def main() -> int:
     sub.add_parser("upload", help="Upload private Forma dataset to Kaggle")
 
     p_push = sub.add_parser("push", help="Push & run Kaggle 2x T4 SFT kernel")
+    p_push.add_argument("--slug", default=KERNEL_SLUG)
+    p_push.add_argument("--resume-from-kernel", default="", help="Previous Kaggle kernel slug holding checkpoint-*")
+    p_push.add_argument("--skip-dry-run", action="store_true")
     p_push.add_argument("--dry-run-only", action="store_true")
     p_push.add_argument("--max-wall-min", type=float, default=680.0)
 
-    sub.add_parser("status")
-    sub.add_parser("logs")
+    p_st = sub.add_parser("status")
+    p_st.add_argument("--slug", default=KERNEL_SLUG)
+    p_lg = sub.add_parser("logs")
+    p_lg.add_argument("--slug", default=KERNEL_SLUG)
     p_fetch = sub.add_parser("fetch")
+    p_fetch.add_argument("--slug", default=KERNEL_SLUG)
     p_fetch.add_argument("--out", default=str(OUT_LOCAL))
 
     a = ap.parse_args()

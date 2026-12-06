@@ -181,7 +181,7 @@ def _raster_chunk(ids, bw, bh, n, x0, y0, P, Z, area, W, tid, zbuf, bary):
 
 def render_view(tri, vnorm, tri_color, tri_mat, tri_part, center, extent, az, el, res=256, ss=2):
     """Một góc → dict mảng: color, view (RGBA uint8), normal (RGBA uint8), depth (uint16), matid, partid (RGB uint8
-    theo chỉ số 0-based; −1 nền → 0). tri_color: [N,3] sRGB 0..1."""
+    theo chỉ số 0-based; −1 nền → 0). tri_color: [N,3] linear RGB 0..1."""
     S = res * ss
     tid, bary, zv, (r, u, b), d = rasterize(tri, center, extent, az, el, S)
     m = tid >= 0
@@ -198,7 +198,7 @@ def render_view(tri, vnorm, tri_color, tri_mat, tri_part, center, extent, az, el
     col = np.zeros((S * S, 3))
     grey = np.zeros((S * S, 3))
     ncam = np.zeros((S * S, 3))
-    col[mi] = lin_to_srgb(srgb_to_lin(tri_color)[t] * shade[:, None])
+    col[mi] = lin_to_srgb(tri_color[t] * shade[:, None])
     grey[mi] = lin_to_srgb(0.7 * shade)[:, None]
     ncam[mi] = np.stack([n @ r, n @ u, n @ b], -1)
     col, grey, ncam = col.reshape(S, S, 3), grey.reshape(S, S, 3), ncam.reshape(S, S, 3)

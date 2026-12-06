@@ -17,7 +17,7 @@ if PT not in sys.path:
     sys.path.insert(0, PT)
 
 from models.molmo3 import chunked_causal_lm_loss  # noqa: E402
-from sft.pipe_2gpu import TwoStageMolmo3, run_1f1b_step  # noqa: E402
+from sft.pipe_2gpu import TwoStageMolmo3, _align_sdpa_mask, _t2a_sdpa_attention_forward, run_1f1b_step  # noqa: E402
 
 
 class _MockVit(nn.Module):
@@ -53,8 +53,9 @@ class _MockConnector(nn.Module):
 
 
 class _MockMolmo3Block(nn.Module):
-    def __init__(self, d: int):
+    def __init__(self, d: int, layer_idx: int = 0):
         super().__init__()
+        self.layer_idx = layer_idx
         self.base_proj = nn.Linear(d, d, bias=False)
         for p in self.base_proj.parameters():
             p.requires_grad_(False)
@@ -63,11 +64,13 @@ class _MockMolmo3Block(nn.Module):
         nn.init.normal_(self.lora_b.weight, std=0.05)
 
     def forward(self, x, rope, attention_mask, past_key_values=None):
+        if past_key_values is not None and hasattr(past_key_values, "record"):
+            past_key_values.record(self.layer_idx, x.shape[1])
         sin_u, cos_u = rope
         rot = x * cos_u[:, 0] + sin_u[:, 0] * 0.01
         delta = torch.tanh(self.base_proj(rot)) + self.lora_b(self.lora_a(rot))
         if attention_mask is not None and attention_mask.ndim == 2:
-            delta = delta * attention_mask.unsqueeze(-1).to(delta.dtype)
+            delta = delta * attention_mask[:, -delta.shape[1]:].unsqueeze(-1).to(delta.dtype)
         return x + 0.2 * delta
 
 
@@ -78,7 +81,7 @@ class _MockTextModel(nn.Module):
         self.wte = nn.Embedding(vocab, d)
         for p in self.wte.parameters():
             p.requires_grad_(False)
-        self.blocks = nn.ModuleList([_MockMolmo3Block(d) for _ in range(n_layers)])
+        self.blocks = nn.ModuleList([_MockMolmo3Block(d, layer_idx=i) for i in range(n_layers)])
         self.ln_f = nn.LayerNorm(d)
         for p in self.ln_f.parameters():
             p.requires_grad_(False)
@@ -283,3 +286,154 @@ def test_two_stage_inference_forward():
         use_cache=False,
     )
     assert out.logits.shape == (mb["input_ids"].shape[0], 2, 128)
+
+
+def test_two_stage_inference_cache_and_mask():
+    torch.manual_seed(987)
+    model = _MockMolmo3(vocab=128, d=16, n_layers=4)
+    pipe = TwoStageMolmo3(
+        model, split=2, dev0="cpu", dev1="cpu", use_gc=False, ce_chunk=4, compute_dtype=torch.float32
+    )
+
+    class _FakeCache:
+        def __init__(self):
+            self.layer_lens: dict[int, int] = {}
+
+        def record(self, layer_idx: int, n_new: int) -> None:
+            self.layer_lens[layer_idx] = self.layer_lens.get(layer_idx, 0) + n_new
+
+        def get_seq_length(self, layer_idx: int = 0) -> int:
+            return self.layer_lens.get(layer_idx, 0)
+
+    mask_calls: list[dict] = []
+
+    def _spy_mask(**kw):
+        cache_obj = kw.get("cache")
+        mask_calls.append({"kwargs": kw, "cache_len": cache_obj.get_seq_length() if cache_obj is not None else None})
+        return kw.get("attention_mask")
+
+    pipe._create_causal_mask = _spy_mask
+    pipe._causal_mask_params = {
+        "config",
+        "inputs_embeds",
+        "attention_mask",
+        "position_ids",
+        "cache",
+        "cache_position",
+        "or_mask_function",
+    }
+    pipe.molmo_model.bidirectional_mask_fn = lambda ids: None
+
+    pipe.install_two_stage_inference_forward()
+    model.eval()
+    mbs, _ = _make_microbatches(rng_seed=3)
+    mb = mbs[0]
+    B, L = mb["input_ids"].shape
+
+    fake_cache = _FakeCache()
+    out1 = model(
+        input_ids=mb["input_ids"],
+        attention_mask=mb["attention_mask"],
+        pixel_values=mb["pixel_values"],
+        token_pooling=mb["token_pooling"],
+        patch_pos_ids=mb["patch_pos_ids"],
+        cache=fake_cache,
+        use_cache=True,
+    )
+    assert out1.past_key_values is fake_cache and out1["cache"] is fake_cache
+    assert len(mask_calls) == 1
+    assert "cache" in mask_calls[0]["kwargs"] and "past_key_values" not in mask_calls[0]["kwargs"]
+    assert mask_calls[0]["cache_len"] == 0
+    assert fake_cache.layer_lens == {0: L, 1: L, 2: L, 3: L}
+
+    next_ids = torch.randint(0, 90, (B, 1))
+    next_mask = torch.cat([mb["attention_mask"], torch.ones((B, 1), dtype=torch.long)], dim=1)
+    out2 = model(
+        input_ids=next_ids,
+        attention_mask=next_mask,
+        cache=out1["cache"],
+        pixel_values=None,
+        use_cache=True,
+    )
+    assert out2["cache"] is fake_cache
+    assert out2.logits.shape == (B, 1, 128)
+    assert len(mask_calls) == 2
+    assert mask_calls[1]["kwargs"]["cache"] is fake_cache
+    assert mask_calls[1]["cache_len"] == L
+    assert fake_cache.layer_lens == {0: L + 1, 1: L + 1, 2: L + 1, 3: L + 1}
+
+
+def test_align_sdpa_mask_bool_to_aligned_fp16():
+    mask = torch.tril(torch.ones((1, 1, 13, 13), dtype=torch.bool))
+    out = _align_sdpa_mask(mask, torch.float16)
+    assert out.shape == (1, 1, 13, 13)
+    assert out.dtype == torch.float16
+    assert out.stride(-1) == 1
+    assert out.stride(-2) == 16 and out.stride(-2) % 8 == 0
+    assert bool(out[mask].eq(0.0).all())
+    assert bool(out[~mask].eq(torch.finfo(torch.float16).min).all())
+
+
+def test_t2a_sdpa_attention_forward_gqa_and_mask():
+    torch.manual_seed(0)
+    mod = SimpleNamespace(num_key_value_groups=4)
+    q = torch.randn(1, 8, 13, 16)
+    k = torch.randn(1, 2, 13, 16)
+    v = torch.randn(1, 2, 13, 16)
+    mask = torch.tril(torch.ones((1, 1, 13, 13), dtype=torch.bool))
+
+    out, _ = _t2a_sdpa_attention_forward(mod, q, k, v, mask, scaling=16 ** -0.5)
+    assert out.shape == (1, 13, 8, 16)
+
+    k_rep = k.repeat_interleave(4, dim=1)
+    v_rep = v.repeat_interleave(4, dim=1)
+    scores = torch.matmul(q, k_rep.transpose(2, 3)) * (16 ** -0.5)
+    scores = scores.masked_fill(~mask, float("-inf"))
+    ref = torch.matmul(torch.softmax(scores, dim=-1), v_rep).transpose(1, 2).contiguous()
+    assert torch.allclose(out, ref, atol=1e-5)
+
+
+def test_pipe_resume_optimizer_scheduler_state(tmp_path):
+    torch.manual_seed(2026)
+    mbs, has_imgs = _make_microbatches(rng_seed=17)
+
+    m1 = _MockMolmo3(vocab=128, d=16, n_layers=4)
+    p1 = TwoStageMolmo3(m1, split=2, dev0="cpu", dev1="cpu", use_gc=False, ce_chunk=4, compute_dtype=torch.float32)
+    opt1 = torch.optim.AdamW(p1.trainable_params, lr=1e-3, weight_decay=0.01)
+    sched1 = torch.optim.lr_scheduler.LambdaLR(opt1, lambda step: max(0.1, 1.0 - 0.1 * step))
+
+    m1.train()
+    opt1.zero_grad(set_to_none=True)
+    loss1, _ = run_1f1b_step(p1, mbs[:2], has_images_list=has_imgs[:2], scaler=None, max_in_flight=2)
+    assert torch.isfinite(torch.tensor(loss1))
+    opt1.step()
+    sched1.step()
+
+    ckpt = tmp_path / "pipe_state.pt"
+    torch.save(
+        {"step": 1, "epoch": 0.5, "optimizer": opt1.state_dict(), "scheduler": sched1.state_dict()},
+        ckpt,
+    )
+    saved_model = copy.deepcopy(m1.state_dict())
+
+    m2 = _MockMolmo3(vocab=128, d=16, n_layers=4)
+    m2.load_state_dict(saved_model)
+    p2 = TwoStageMolmo3(m2, split=2, dev0="cpu", dev1="cpu", use_gc=False, ce_chunk=4, compute_dtype=torch.float32)
+    opt2 = torch.optim.AdamW(p2.trainable_params, lr=1e-3, weight_decay=0.01)
+    sched2 = torch.optim.lr_scheduler.LambdaLR(opt2, lambda step: max(0.1, 1.0 - 0.1 * step))
+
+    st = torch.load(ckpt, map_location="cpu", weights_only=False)
+    opt2.load_state_dict(st["optimizer"])
+    sched2.load_state_dict(st["scheduler"])
+    assert sched2.get_last_lr() == pytest.approx(sched1.get_last_lr())
+
+    before_params = [p.detach().clone() for p in p2.trainable_params]
+    m2.train()
+    opt2.zero_grad(set_to_none=True)
+    loss2, _ = run_1f1b_step(p2, mbs[2:4], has_images_list=has_imgs[2:4], scaler=None, max_in_flight=2)
+    assert torch.isfinite(torch.tensor(loss2))
+    opt2.step()
+    sched2.step()
+
+    diffs = [float((p.detach() - b).abs().max().item()) for p, b in zip(p2.trainable_params, before_params)]
+    assert max(diffs) > 1e-6

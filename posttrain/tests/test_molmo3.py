@@ -448,6 +448,7 @@ def test_route_extra_kwargs_rejects_unknown_tensors():
 
 
 def test_run_sessions_uses_act_batch(tmp_path):
+    pytest.importorskip("wasmtime")
     tdir = tmp_path / "t"
     tdir.mkdir()
     for az in (45, 135, 225, 315):
@@ -578,6 +579,7 @@ def test_patch_molmo3_model_batched_loss_gc_and_lora():
         def forward(self, input_ids, attention_mask=None, position_ids=None, past_key_values=None,
                     pixel_values=None, token_pooling=None, patch_pos_ids=None, input_point_ids=None,
                     grounding_state=None, use_cache=True):
+            self.last_past_key_values = past_key_values
             B, L = input_ids.shape
             x = self.transformer.wte(input_ids)
             if pixel_values is not None:
@@ -654,3 +656,18 @@ def test_patch_molmo3_model_batched_loss_gc_and_lora():
     m.eval()
     out_eval = m(input_ids=torch.tensor([[2, 10, 11]]), logits_to_keep=2)
     assert out_eval.loss is None and out_eval.logits.shape == (1, 2, 64)
+
+    class _FakeCache:
+        def get_seq_length(self):
+            return 3
+
+    fake_cache = _FakeCache()
+    out_c = m(input_ids=torch.tensor([[2, 10, 11]]), cache=fake_cache, use_cache=True)
+    assert m.model.last_past_key_values is fake_cache
+    assert out_c.past_key_values is fake_cache and out_c["cache"] is fake_cache
+
+    out_p = m(input_ids=torch.tensor([[2, 10, 11]]), past_key_values=fake_cache, use_cache=True)
+    assert out_p["cache"] is fake_cache
+
+    out_nc = m(input_ids=torch.tensor([[2, 10, 11]]), use_cache=False)
+    assert out_nc.past_key_values is None and "cache" not in out_nc

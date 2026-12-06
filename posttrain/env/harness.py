@@ -40,14 +40,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from env.forma import FormaError, FormaSession, FormaTrap, Mesh, parse_glb  # noqa: E402
 from env.geom import geometry_stats  # noqa: E402
 from env.hullyeah import MAX_AUDIT_TRIS, HullyeahError, audit, to_glb  # noqa: E402
-from env.raster import render_view  # noqa: E402
+from env.raster import lin_to_srgb, render_view  # noqa: E402
 
 STD_VIEWS = [[45, 25], [135, 25], [225, 25], [315, 25]]
 FUEL_PER_SEC = 4_000_000_000
 ASSIGN = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)", re.M)
 LINE_ERR = re.compile(r"line (\d+)")
 PART_MARK = re.compile(r"^#\s*@part\s+([A-Za-z0-9_.\-]+)\s*$")
-FINAL = "__model"
+FINAL = "t2a_model"
 NL = chr(10)
 
 
@@ -179,7 +179,8 @@ def check_mesh(glb: bytes, extent: float, tris: int) -> dict:
 
 # ---------------------------------------------------------------------------------------------- job
 def _hex(rgb):
-    return "#" + "".join(f"{int(round(max(0.0, min(1.0, float(x))) * 255)):02x}" for x in rgb[:3])
+    srgb = lin_to_srgb(rgb[:3])
+    return "#" + "".join(f"{int(round(max(0.0, min(1.0, float(x))) * 255)):02x}" for x in srgb)
 
 
 def run_job(job: dict) -> dict:

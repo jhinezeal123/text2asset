@@ -32,7 +32,7 @@ def test_errors_and_timeout():
         FormaSession().eval("x = nope(1)\n")
     s = FormaSession(fuel=20_000_000)
     with pytest.raises(FormaTrap, match="TIMEOUT"):
-        s.eval("x = sphere(1, segs=128) | subsurf(3)\n")
+        s.eval("x = sphere(1, segs=64) | subsurf(2)\n")
     assert s.eval("y = box(1, 1, 1)\n")["ok"]          # instance được dựng lại sau bẫy
 
 
@@ -74,7 +74,7 @@ def test_harness_errors(tmp_path):
     assert not r["ok"] and "FormaError" in r["error"] and r["error_part"] == "b"
     r = run_job({"key": "l", "code": 'x = load("a.glb")\n', "out_dir": str(tmp_path)})
     assert r["error"].startswith("SANDBOX")
-    r = run_job({"key": "t", "code": "x = sphere(1, segs=128) | subsurf(3)\n", "out_dir": str(tmp_path),
+    r = run_job({"key": "t", "code": "x = sphere(1, segs=64) | subsurf(2)\n", "out_dir": str(tmp_path),
                  "timeout": 0.005})
     assert r["error"] == "TIMEOUT"
 
@@ -324,7 +324,7 @@ def test_simplify_expr_folds_scale_move():
              "cyl(0.5, 1, segs=8) | scale(2, 2, 3) | rot(0, 0, 30)": "cyl(1, 3, segs=8) | rot(0, 0, 30)",
              "cyl(1, 2) | scale(0.5, 0.25, 1)": "cyl(1, 2) | scale(0.5, 0.25, 1)",              # elip: giữ scale
              "cyl(0.3, 1, rot=(90, 0, 0)) | scale(2, 1, 1)": "cyl(0.3, 1, rot=(90, 0, 0)) | scale(2, 1, 1)",
-             "box(1, 1, 1) | add(sphere(1) | scale(0.5) | move(0, 0, 1))": "box(1, 1, 1) | add(sphere(0.5, at=(0, 0, 1)))"}
+             "box(1, 1, 1) | add(sphere(1) | scale(0.5) | move(0, 0, 0.9))": "box(1, 1, 1) | add(sphere(0.5, at=(0, 0, 0.9)))"}
     s = FormaSession()
     for src, want in cases.items():
         got = simplify_expr(src)

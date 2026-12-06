@@ -92,6 +92,74 @@ def _call_block_direct(
     return out[0] if isinstance(out, tuple) else out
 
 
+def _move_mask(mask: Any, dev: str | torch.device) -> Any:
+    """Recursively move a causal mask tensor, dict of masks, or BlockMask-like object to `dev`."""
+    if mask is None:
+        return None
+    if isinstance(mask, dict):
+        return {k: _move_mask(v, dev) for k, v in mask.items()}
+    if hasattr(mask, "to"):
+        return mask.to(dev)
+    return mask
+
+
+def _align_sdpa_mask(mask: Any, dtype: torch.dtype) -> Any:
+    """Convert 4D bool SDPA masks to 8-aligned floating-point bias so CUTLASS mem-efficient SDPA runs on T4 (sm_75)."""
+    if not (isinstance(mask, torch.Tensor) and mask.ndim == 4 and dtype in (torch.float16, torch.bfloat16)):
+        return mask
+    B, H, Q, K = mask.shape
+    K_aligned = ((K + 7) // 8) * 8
+    if mask.dtype == torch.bool:
+        neg = torch.finfo(dtype).min
+        buf = torch.full((B, H, Q, K_aligned), neg, dtype=dtype, device=mask.device)
+        buf[..., :K].masked_fill_(mask, 0.0)
+        return buf[..., :K]
+    if mask.dtype != dtype or mask.stride(-2) % 8 != 0 or mask.stride(-1) != 1:
+        neg = torch.finfo(dtype).min
+        buf = torch.full((B, H, Q, K_aligned), neg, dtype=dtype, device=mask.device)
+        buf[..., :K].copy_(mask.to(dtype))
+        return buf[..., :K]
+    return mask
+
+
+def _t2a_sdpa_attention_forward(module, q, k, v, attention_mask, dropout=0.0, scaling=None, **kwargs):
+    """SDPA without `enable_gqa=True` and preserving 8-aligned mask strides so T4 uses CUTLASS mem-efficient SDPA."""
+    if q.shape[1] != k.shape[1]:
+        n_rep = getattr(module, "num_key_value_groups", q.shape[1] // k.shape[1])
+        k = k.repeat_interleave(n_rep, dim=1)
+        v = v.repeat_interleave(n_rep, dim=1)
+    if attention_mask is not None and isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 4:
+        if attention_mask.shape[-1] != k.shape[-2]:
+            attention_mask = attention_mask[:, :, :, : k.shape[-2]]
+        if attention_mask.dtype != q.dtype or attention_mask.stride(-2) % 8 != 0 or attention_mask.stride(-1) != 1:
+            attention_mask = _align_sdpa_mask(attention_mask, q.dtype)
+    is_causal = attention_mask is None and q.shape[-2] > 1
+    out = torch.nn.functional.scaled_dot_product_attention(
+        q, k, v, attn_mask=attention_mask, dropout_p=dropout, scale=scaling, is_causal=is_causal
+    )
+    return out.transpose(1, 2).contiguous(), None
+
+
+def _register_t2a_sdpa(text_config: Any) -> None:
+    """Switch `sdpa` on `text_config` to `t2a_sdpa` so HuggingFace's SDPA integration cannot fall back to MATH."""
+    if getattr(text_config, "_attn_implementation", None) != "sdpa":
+        return
+    try:
+        from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+        ALL_ATTENTION_FUNCTIONS["t2a_sdpa"] = _t2a_sdpa_attention_forward
+        try:
+            from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS
+
+            if "sdpa" in ALL_MASK_ATTENTION_FUNCTIONS:
+                ALL_MASK_ATTENTION_FUNCTIONS["t2a_sdpa"] = ALL_MASK_ATTENTION_FUNCTIONS["sdpa"]
+        except Exception:
+            pass
+        text_config._attn_implementation = "t2a_sdpa"
+    except Exception:
+        pass
+
+
 def _clip_grad_norm_multidevice(params: list[nn.Parameter], max_norm: float) -> float:
     """Compute global L2 grad norm across multiple CUDA devices and clip in place."""
     grads = [p.grad for p in params if p.grad is not None]
@@ -136,6 +204,8 @@ class TwoStageMolmo3:
         self.compute_dtype = compute_dtype
         self._rope_sin_cos = _resolve_rope_fn(self.molmo_model)
         self._create_causal_mask, self._causal_mask_params = _get_create_causal_mask()
+        if self.compute_dtype in (torch.float16, torch.bfloat16) and str(self.dev0).startswith("cuda"):
+            _register_t2a_sdpa(self.text_config)
 
         blocks = self.transformer.blocks
         n_layers = len(blocks)
@@ -213,14 +283,18 @@ class TwoStageMolmo3:
                 "config": self.text_config,
                 "inputs_embeds": hidden,
                 "attention_mask": attention_mask,
-                "past_key_values": past_key_values,
                 "position_ids": position_ids,
             }
+            if "cache" in self._causal_mask_params:
+                mask_kwargs["cache"] = past_key_values
+            else:
+                mask_kwargs["past_key_values"] = past_key_values
             if "cache_position" in self._causal_mask_params:
                 mask_kwargs["cache_position"] = torch.arange(past_len, past_len + L, device=hidden.device)
             if past_len == 0 and input_ids is not None:
                 mask_kwargs["or_mask_function"] = self.molmo_model.bidirectional_mask_fn(input_ids)
             mask = self._create_causal_mask(**mask_kwargs)
+            mask = _align_sdpa_mask(mask, self.compute_dtype)
         elif hasattr(self.molmo_model, "_make_test_mask"):
             mask = self.molmo_model._make_test_mask(input_ids, attention_mask, past_len)
 
@@ -365,8 +439,11 @@ class TwoStageMolmo3:
             use_cache=True,
             logits_to_keep=0,
             grounding_state=None,
+            cache=None,
             **kwargs,
         ):
+            if past_key_values is None:
+                past_key_values = cache  # transformers >= 5.25 passes the KV cache as `cache=`
             use_cache = bool(use_cache if use_cache is not None else getattr(self_base.config, "use_cache", True))
             if use_cache and past_key_values is None:
                 try:
@@ -419,24 +496,26 @@ class TwoStageMolmo3:
 
             with pipe._autocast(pipe.dev1):
                 h1 = h0.to(pipe.dev1)
-                ids1 = input_ids.to(pipe.dev1) if is_prefill else None
-                mask1 = attention_mask.to(pipe.dev1) if attention_mask is not None else None
-                pos1 = position_ids.to(pipe.dev1) if position_ids is not None else None
-                sin1, cos1, cm1 = pipe._rope_and_mask(
-                    h1, ids1, mask1, position_ids=pos1,
-                    past_key_values=past_key_values, past_len=past_len,
-                )
+                # Reuse pre-mutation Stage 0 RoPE & mask so Stage 1 doesn't observe layer-0's updated cache length.
+                sin1 = sin0.to(pipe.dev1)
+                cos1 = cos0.to(pipe.dev1)
+                cm1 = _move_mask(cm0, pipe.dev1)
                 for blk in pipe.blocks_s1:
                     h1 = _call_block_direct(blk, h1, sin1, cos1, cm1, past_key_values=past_key_values)
                 if isinstance(logits_to_keep, slice):
                     h1 = h1[:, logits_to_keep, :]
                 elif isinstance(logits_to_keep, int) and logits_to_keep > 0:
                     h1 = h1[:, -logits_to_keep:, :]
+                elif isinstance(logits_to_keep, torch.Tensor):
+                    h1 = h1[:, logits_to_keep, :]
                 logits = pipe.lm_head(pipe.ln_f(h1))
                 if logits.device != pipe.dev0:
                     logits = logits.to(pipe.dev0)
 
-            return CausalLMOutputWithPast(logits=logits, past_key_values=past_key_values)
+            out = CausalLMOutputWithPast(logits=logits, past_key_values=past_key_values)
+            if past_key_values is not None and "cache" not in out:
+                out["cache"] = past_key_values
+            return out
 
         self.base.forward = types.MethodType(forward, self.base)
 
@@ -764,9 +843,15 @@ def train_pipe_2gpu(
             global_step = int(st.get("step", 0))
             start_epoch = float(st.get("epoch", 0.0))
             log_history = list(st.get("log_history") or [])
-            log(f"resumed pipe_state from {ps_path} at step={global_step}")
+    start_step = global_step
+    if args.resume and os.path.exists(os.path.join(args.resume, "pipe_state.pt")):
+        ps_path = os.path.join(args.resume, "pipe_state.pt")
+        log(
+            f"resumed pipe_state from {ps_path} at step={global_step} "
+            f"epoch={start_epoch:.4f} lr={scheduler.get_last_lr()[0]:.2e}"
+        )
 
-    def make_loader(ep_idx: int) -> DataLoader:
+    def make_loader(ep_idx: int, skip_batches: int = 0) -> tuple[DataLoader, int]:
         ds = _ListDataset(train_rows)
         nw = int(args.num_workers)
         kw: dict[str, Any] = {
@@ -778,7 +863,7 @@ def train_pipe_2gpu(
             kw["persistent_workers"] = False
             kw["prefetch_factor"] = 4
         if args.dynamic_batch:
-            kw["batch_sampler"] = DynamicTokenBatchSampler(
+            sampler = DynamicTokenBatchSampler(
                 n_images=[len(r.get("images") or []) for r in train_rows],
                 lengths=[estimate_row_tokens(r, tokens_per_img=tok_per_img) for r in train_rows],
                 max_tokens=args.max_batch_tokens,
@@ -786,10 +871,14 @@ def train_pipe_2gpu(
                 max_images=args.max_batch_images,
                 seed=args.seed + ep_idx,
             )
-        else:
-            kw["batch_size"] = args.batch_size
-            kw["shuffle"] = True
-        return DataLoader(ds, **kw)
+            if skip_batches > 0:
+                sampler.batches = sampler.batches[skip_batches:]
+                log(f"resume fast-skip: skipped {skip_batches} micro-batches in epoch {ep_idx} ({len(sampler.batches)} remaining)")
+            kw["batch_sampler"] = sampler
+            return DataLoader(ds, **kw), 0
+        kw["batch_size"] = args.batch_size
+        kw["shuffle"] = True
+        return DataLoader(ds, **kw), skip_batches
 
     eval_metrics: dict[str, Any] = {}
     if val_rows and not args.resume and not args.dry_run:
@@ -809,10 +898,10 @@ def train_pipe_2gpu(
     for ep_idx in range(int(start_epoch), max_epochs):
         if global_step >= target_steps or stopped_early:
             break
-        loader = make_loader(ep_idx)
-        it = iter(loader)
         skip_batches = (global_step - ep_idx * steps_per_epoch) * grad_accum if ep_idx == int(start_epoch) and global_step > 0 else 0
-        for _ in range(max(0, skip_batches)):
+        loader, rem_skip = make_loader(ep_idx, skip_batches)
+        it = iter(loader)
+        for _ in range(max(0, rem_skip)):
             try:
                 next(it)
             except StopIteration:
@@ -841,7 +930,7 @@ def train_pipe_2gpu(
             loss_acc += step_loss
             loss_cnt += 1
 
-            if global_step <= 3 or global_step % (1 if args.dry_run else 10) == 0:
+            if global_step <= 3 or global_step == start_step + 1 or global_step % (1 if args.dry_run else 10) == 0:
                 mean_l = loss_acc / max(1, loss_cnt)
                 loss_acc, loss_cnt = 0.0, 0
                 lr_val = scheduler.get_last_lr()[0]

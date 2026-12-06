@@ -768,7 +768,7 @@ def main() -> None:
     log(f"dataset: train={len(train_rows)}, val={len(val_rows)}, model={a.model}")
 
     has_cuda = torch.cuda.is_available()
-    use_bf16 = has_cuda and torch.cuda.is_bf16_supported()
+    use_bf16 = has_cuda and torch.cuda.get_device_capability(0)[0] >= 8 and torch.cuda.is_bf16_supported()
     use_fp16 = has_cuda and not use_bf16
     compute_dtype_str = "bfloat16" if use_bf16 else ("float16" if has_cuda else "float32")
     compute_dtype = getattr(torch, compute_dtype_str)

@@ -182,7 +182,7 @@ class Session:
                 L.append(f"Floating pieces: {nf} piece(s) ({kinds}) do not touch the main body "
                          "(penalized; make parts overlap slightly).")
             fw = list(dict.fromkeys(str(w) for w in ((res.get("forma") or {}).get("warnings") or [])
-                                    if "__model" not in str(w)))
+                                    if "__model" not in str(w) and "t2a_model" not in str(w)))
             if fw:
                 L.append("Forma warnings: " + "; ".join(fw[:6]))
             rep = self.cur_ev.get("report")
