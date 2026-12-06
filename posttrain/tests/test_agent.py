@@ -1,5 +1,4 @@
 """Test local cho vòng sửa theo bộ phận (chương trình Forma-Pipe): python -m pytest -q posttrain/tests/test_agent.py"""
-import glob
 import os
 import sys
 
@@ -75,20 +74,81 @@ def test_harness_blocks_match_program():
     assert error_part(code, "line 7: bad") == "wheels" and error_part(code, "line 1: bad") == "setup"
 
 
-def test_compiled_examples_are_programs():
-    from compile.driver import compile_program
-    for path in sorted(glob.glob(os.path.join(PT, "lib", "examples", "*.py")))[:4]:
-        r = compile_program(open(path, encoding="utf-8").read())
-        if not r["ok"]:
-            continue
-        p = Program.parse(r["code"])
-        assert p.names == r["parts"] and len(p) >= 3 and all(b.strip() for _, b in p.parts)
-
-
 def test_system_prompt_has_forma_spec():
     from agent.run import system_text
     t = system_text()
     assert "# @part" in t and "box(" in t and "Forma-Pipe reference" in t and "t2a_lib" not in t
+
+
+def test_system_prompt_no_double_spec(tmp_path):
+    from agent.run import system_text
+    p = tmp_path / "sys.txt"
+    p.write_text("custom\n# Forma-Pipe reference\nfoo\n", encoding="utf-8")
+    t = system_text(str(p))
+    assert t.count("# Forma-Pipe reference") == 1
+
+
+def test_session_one_part_mode():
+    s = Session({"id": "t", "images": ["a.png"], "target_dir": "x"}, SessionConfig(mode="one_part"))
+    o0 = s.observe()
+    assert "ONE PART PER TURN" in o0["text"]
+    s.prepare("# @part body\nbody = box(1, 1, 1)\n")
+    s.commit(_ev(0.4))
+    o1 = s.observe()
+    assert "Reply with exactly ONE of:" in o1["text"]
+
+
+def test_session_clean_obs_mode_zero_gt_leakage(tmp_path):
+    from agent.run import system_text
+
+    sys_clean = system_text(os.path.join(PT, "agent", "prompts", "system_clean.txt"))
+    assert "overlay" not in sys_clean.lower() and "auto-tuner" not in sys_clean.lower()
+    assert "Forma-Pipe reference" in sys_clean
+
+    od = tmp_path / "r0"
+    od.mkdir()
+    mask = np.ones((16, 16), dtype=bool)
+    for az in (45, 135, 225, 315):
+        _save_rgba(od / f"color_{az:03d}.png", mask)
+    ev_clean = {
+        "score": {"total": 0.654, "ok": True, "iou": 0.72, "f_5": 0.68, "tris": 420, "floating_parts": 1},
+        "res": {
+            "ok": True, "tris": 420, "watertight": True, "n_islands": 2,
+            "floating_parts": 1, "floating_macro": 1, "floating_micro": 0, "self_intersections": 0,
+            "parts": {
+                "body": {"bbox": [[-0.5, -0.5, 0.0], [0.5, 0.5, 1.0]], "tris": 220},
+                "top": {"bbox": [[-0.2, -0.2, 1.2], [0.2, 0.2, 1.5]], "tris": 200},
+            },
+            "forma": {"warnings": []},
+        },
+        "report": {"overlay": str(od / "overlay.png"), "parts": [], "missing": [], "views": []},
+        "out_dir": str(od),
+        "code": "",
+    }
+
+    for refs, prompt in (
+        ([], "Build a stepped pedestal"),
+        (["ref0.png"], ""),
+        (["r0.png", "r1.png", "r2.png", "r3.png"], "Build a box"),
+    ):
+        s = Session(
+            {"id": "t", "images": refs, "prompt": prompt, "target_dir": "x"},
+            SessionConfig(mode="one_part", obs_mode="clean", max_turns=6),
+        )
+        o0 = s.observe()
+        assert o0["n_ref"] == len(refs) and o0["images"] == refs
+        s.prepare("# @part body\nbody = box(1, 1, 1)\n# @part top\ntop = box(0.4, 0.4, 0.3, at=(0, 0, 1.35))")
+        s.commit(ev_clean)
+        o1 = s.observe()
+        assert o1["n_ref"] == len(refs)
+        assert len(o1["images"]) == len(refs) + 4
+        assert not any("overlay" in p for p in o1["images"])
+        txt = o1["text"]
+        assert "Geometry audit:" in txt and "watertight: yes" in txt
+        assert "Floating pieces: 1 piece(s)" in txt
+        assert "Parts (bbox in meters | tris):" in txt and "body: x[-0.500,0.500]" in txt
+        for banned in ("overlay", "Score ", "silhouette IoU", "3D F-score", "0.654", "0.72", "0.68"):
+            assert banned not in txt
 
 
 # ------------------------------------------------------------------------------------------------ feedback

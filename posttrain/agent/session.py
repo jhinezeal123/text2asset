@@ -68,6 +68,78 @@ EDIT_ONE = """Reply with exactly ONE of:
 - `# @done` when every part of the reference is present.
 Small offsets and colors are tuned automatically: fix only clear structural mistakes, then keep adding parts."""
 
+START_CLEAN = """Build the 3D object described or shown below.
+{img_note}{task_block}Write the COMPLETE Forma-Pipe program now, split into parts: before each component put a line `# @part <name>` (one word per name, underscores allowed). A part's result is the last variable assigned in it; all parts are unioned automatically.
+Set realistic proportions, positions, overlaps, and colors directly. After this turn you will inspect 4 rendered views and a geometry self-audit of your mesh."""
+
+START_ONE_CLEAN = """Build the 3D object described or shown below, ONE PART PER TURN.
+{img_note}{task_block}This turn: write `# @part <name>` and the Forma-Pipe code of the FIRST part only: the main structural base or core piece the rest connects to (one word per name, underscores allowed).
+Set realistic proportions, position, and color directly. In each later turn you will inspect 4 rendered views and a geometry self-audit of your program to fix issues or add the next part."""
+
+EDIT_RULES_CLEAN = """Inspect your 4 rendered views, the geometry audit, and the per-part bounding boxes against the target task/image(s).
+Reply with ONLY the parts you add or change (`# @part <name>` + its complete new code), `# @delete <name>`, `# @revert`, or `# @done` if complete and watertight. Fix proportions, floating parts, placements, colors, and missing details directly."""
+
+EDIT_ONE_CLEAN = """Inspect your 4 rendered views, the geometry audit, and the per-part bounding boxes against the target task/image(s).
+Reply with ONE of:
+- add a new part: `# @part <new name>` + its complete code (attached cleanly to the body);
+- fix an existing part: `# @part <existing name>` + its complete new code (fix shape, size, placement, gap/floating, or color);
+- remove an extra part: `# @delete <name>`;
+- finish: `# @done` when all major components and details match cleanly with no floating parts."""
+
+
+def format_self_audit(res: dict | None, part_order: list[str] | None = None, tri_budget: int = 20000) -> list[str]:
+    """Định dạng phản hồi tự kiểm hoàn toàn từ kết quả thực thi ứng viên (không dùng GT)."""
+    res = res or {}
+    L: list[str] = []
+    tris = int(res.get("tris") or 0)
+    wt = res.get("watertight")
+    wt_s = "yes" if wt is True else ("no" if wt is False else "unknown")
+    nislands = res.get("n_islands")
+    isl_s = str(int(nislands)) if isinstance(nislands, (int, float)) else "unknown"
+    parts = res.get("parts") or {}
+    bbs = [v["bbox"] for v in parts.values() if isinstance(v, dict) and v.get("bbox")]
+    bbox_s = ""
+    if bbs:
+        lo = [min(b[0][i] for b in bbs) for i in range(3)]
+        hi = [max(b[1][i] for b in bbs) for i in range(3)]
+        sx, sy, sz = hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]
+        bbox_s = (
+            f" | bbox x[{lo[0]:.2f},{hi[0]:.2f}] y[{lo[1]:.2f},{hi[1]:.2f}] z[{lo[2]:.2f},{hi[2]:.2f}]"
+            f" (size {sx:.2f}x{sy:.2f}x{sz:.2f}m)"
+        )
+    L.append(f"Geometry audit: triangles {tris:,}/{tri_budget:,} | watertight: {wt_s} | islands: {isl_s}{bbox_s}")
+    if tris > tri_budget:
+        L.append("Over the triangle budget: use fewer sides/segments or fewer copies.")
+    nf = int(res.get("floating_parts") or 0)
+    if nf > 0:
+        big, tiny = int(res.get("floating_macro") or 0), int(res.get("floating_micro") or 0)
+        kinds = ", ".join(x for x in (f"{big} large" if big else "", f"{tiny} tiny" if tiny else "") if x)
+        kind_s = f" ({kinds})" if kinds else ""
+        L.append(f"Floating pieces: {nf} piece(s){kind_s} do not touch the main body (penalized; make parts overlap slightly).")
+    si = int(res.get("self_intersections") or 0)
+    if si > 0:
+        L.append(f"Self-intersections: {si} detected.")
+    fw = list(dict.fromkeys(str(w) for w in ((res.get("forma") or {}).get("warnings") or [])
+                            if "__model" not in str(w) and "t2a_model" not in str(w)))
+    if fw:
+        L.append("Forma warnings: " + "; ".join(fw[:6]))
+    order = [n for n in (part_order or []) if n in parts] + [n for n in parts if n not in (part_order or [])]
+    if order:
+        L.append("Parts (bbox in meters | tris):")
+        for name in order:
+            info = parts.get(name) or {}
+            bb = info.get("bbox")
+            ptris = int(info.get("tris") or 0)
+            if bb:
+                lo, hi = bb[0], bb[1]
+                L.append(
+                    f"  {name}: x[{lo[0]:.3f},{hi[0]:.3f}] y[{lo[1]:.3f},{hi[1]:.3f}] "
+                    f"z[{lo[2]:.3f},{hi[2]:.3f}] | {ptris} tris"
+                )
+            else:
+                L.append(f"  {name}: {ptris} tris")
+    return L
+
 
 @dataclass
 class SessionConfig:
@@ -80,7 +152,8 @@ class SessionConfig:
     history: int = 6
     tri_budget: int = 20000
     mode: str = "full"            # "full": lượt đầu viết cả chương trình | "one_part": mỗi lượt một bộ phận
-    obs_maps: bool = False        # thêm ảnh lỗi pháp tuyến (nerr.png) vào quan sát khi có normal map
+    obs_mode: str = "legacy"      # "legacy": có overlay/score (cũ) | "clean": chỉ render + Hullyeah audit + bbox (test-time)
+    obs_maps: bool = False        # thêm ảnh lỗi pháp tuyến (nerr.png) vào quan sát khi có normal map (chỉ legacy)
 
 
 @dataclass
@@ -144,12 +217,63 @@ class Session:
         rep = self.cur_ev.get("report") or {}
         return rep.get("nerr") if rep.get("overlay") and rep.get("nerr") else None
 
+    def _img_note_clean(self, n_ref: int, with_render: bool) -> str:
+        if n_ref == 0:
+            ref = "No reference image (text-to-3D)"
+        elif n_ref == 1:
+            ref = "1 reference image"
+        else:
+            ref = f"1-{n_ref} reference images (views of the target object)"
+        if not with_render:
+            return ref
+        r0, r1 = n_ref + 1, n_ref + 4
+        return f"{ref}; {r0}-{r1} renders of YOUR current program (azimuth 45, 135, 225, 315 deg; el 25 deg; front faces -Y)"
+
+    def _observe_clean(self) -> dict:
+        refs = list(self.task.get("images") or [])
+        n_ref = len(refs)
+        prompt = str(self.task.get("prompt") or "").strip()
+        if self.cur is None:
+            img_note = f"Images: {self._img_note_clean(n_ref, False)}.\n" if n_ref > 0 else ""
+            task_block = f"Task: {prompt}\n" if prompt else ""
+            text = (START_ONE_CLEAN if self.cfg.mode == "one_part" else START_CLEAN).format(
+                img_note=img_note, task_block=task_block
+            )
+            return {"text": text, "images": refs, "n_ref": n_ref, "turn": self.turn, "stage": self.stage, "done": self.done}
+
+        has_render = self.ok(self.cur_ev)
+        images = list(refs)
+        if has_render:
+            od = self.cur_ev["out_dir"]
+            images += [os.path.join(od, f"color_{a:03d}.png") for a in (45, 135, 225, 315)]
+        L = [f"Images: {self._img_note_clean(n_ref, has_render)}."]
+        if prompt:
+            L.append(f"Task: {prompt}")
+        L.append("")
+        L.append(f"Turn {self.turn + 1}/{self.cfg.max_turns}")
+        if has_render:
+            res = self.cur_ev.get("res") or {}
+            L += format_self_audit(res, self.cur.names, self.cfg.tri_budget)
+        else:
+            L.append("Your program does not run yet, so there is no render.")
+        if self.history:
+            L.append("History: " + " | ".join(self.history[-self.cfg.history:]))
+        if self.notes:
+            L += self.notes
+            self.notes = []
+        rules = EDIT_ONE_CLEAN if self.cfg.mode == "one_part" else EDIT_RULES_CLEAN
+        L += ["", "Current program:", "```forma", self.cur.to_code().rstrip(), "```", "", rules]
+        return {"text": "\n".join(L), "images": images, "n_ref": n_ref, "turn": self.turn, "stage": self.stage, "done": self.done}
+
     def observe(self) -> dict:
-        """{'text', 'images' (đường dẫn), 'turn', 'stage', 'done'}."""
-        refs = list(self.task["images"])
+        """{'text', 'images' (đường dẫn), 'n_ref', 'turn', 'stage', 'done'}."""
+        if self.cfg.obs_mode == "clean":
+            return self._observe_clean()
+        refs = list(self.task.get("images") or [])
+        n_ref = len(refs)
         if self.cur is None:
             text = (START_ONE if self.cfg.mode == "one_part" else START).format(img_note=self._img_note(False))
-            return {"text": text, "images": refs, "turn": self.turn, "stage": self.stage, "done": self.done}
+            return {"text": text, "images": refs, "n_ref": n_ref, "turn": self.turn, "stage": self.stage, "done": self.done}
         has_render = self.ok(self.cur_ev)
         images = list(refs)
         if has_render:
@@ -197,7 +321,7 @@ class Session:
             self.notes = []
         rules = EDIT_ONE if self.cfg.mode == "one_part" else EDIT_RULES
         L += ["", "Current program:", "```forma", self.cur.to_code().rstrip(), "```", "", rules]
-        return {"text": "\n".join(L), "images": images, "turn": self.turn, "stage": self.stage, "done": self.done}
+        return {"text": "\n".join(L), "images": images, "n_ref": n_ref, "turn": self.turn, "stage": self.stage, "done": self.done}
 
     # ------------------------------------------------------------------ hành động
     def prepare(self, text: str) -> str | None:
@@ -257,13 +381,25 @@ class Session:
             label += f": ERROR {str(s.get('error'))[:60]}" + (" (not applied)" if self.cur is not new else "")
         else:
             t = ev["score"]["total"]
+            res = ev.get("res") or {}
+            clean_mode = self.cfg.obs_mode == "clean"
             if self.cfg.accept == "improve" and prev_ok and t < prev_total - self.cfg.tol:
-                self.notes.append(f"Your edit scored {t:.3f} < {prev_total:.3f} and was rolled back.")
-                label += f" -> {t:.3f} (rolled back)"
+                if clean_mode:
+                    self.notes.append("Your edit was rolled back to keep the previous program.")
+                    label += " (rolled back)"
+                else:
+                    self.notes.append(f"Your edit scored {t:.3f} < {prev_total:.3f} and was rolled back.")
+                    label += f" -> {t:.3f} (rolled back)"
             else:
                 self.cur, self.cur_ev, accepted = new, ev, True
-                d = f" ({t - prev_total:+.3f})" if prev_ok else ""
-                label += f" -> {t:.3f}{d}"
+                if clean_mode:
+                    tris = int(res.get("tris") or ev["score"].get("tris") or 0)
+                    nf = int(res.get("floating_parts") or ev["score"].get("floating_parts") or 0)
+                    fl_s = f", {nf} floating" if nf > 0 else ""
+                    label += f" (ok{fl_s}, {tris:,} tris)"
+                else:
+                    d = f" ({t - prev_total:+.3f})" if prev_ok else ""
+                    label += f" -> {t:.3f}{d}"
             self._update_best(new, ev)
         self.history.append(label)
         rec.update(total=None if ev is None else ev["score"].get("total"), ok=self.ok(ev),

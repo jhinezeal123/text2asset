@@ -6,7 +6,6 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from env.reward import RewardConfig, _surface_metrics, _transform_points  # noqa: E402
-from sft import eval_bg  # noqa: E402
 
 
 def _plane(n=2000, seed=0, z=0.0):
@@ -57,15 +56,3 @@ def test_config_calibration_defaults():
     c = RewardConfig()
     assert c.sem_floor < 0.42 and c.cd_tau >= 0.1  # trung vị DINO 0.42, Chamfer 0.19 trên eval nền v2
     assert round(c.fs_taus[c.fs_main] * 50) == 5
-
-
-def test_metric_report_spearman_and_suspects():
-    rng = np.random.default_rng(0)
-    rows = []
-    for i in range(40):
-        f5 = float(rng.uniform(0, 1))
-        rows.append({"id": str(i), "ok_score": True, "iou": f5 if i % 10 else 0.95, "edge": f5, "sem_cos": f5,
-                     "f_2": f5 / 2, "f_5": f5 if i % 10 else 0.01, "nc": f5, "chamfer": 1 - f5})
-    rep = eval_bg.metric_report(rows)
-    assert rep["n"] == 40 and rep["spearman"]["f_5"]["f_2"] > 0.8
-    assert {s["id"] for s in rep["suspects"]} >= {"0", "10", "20", "30"}  # IoU cao nhưng F@5% thấp

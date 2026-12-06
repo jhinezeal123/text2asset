@@ -33,6 +33,7 @@ PARQUET_SCHEMA = pa.schema([
     ("tris", pa.int32()),
     ("fg_frac", pa.float32()),
     ("license", pa.string()),
+    ("n_ref", pa.int32()),
 ])
 
 
@@ -55,6 +56,7 @@ def _normalize_row(row: dict[str, Any], default_system: str = "") -> dict[str, A
         "tris": int(row.get("tris") or 0),
         "fg_frac": float(row.get("fg_frac") or 0.0),
         "license": str(row.get("license") or ""),
+        "n_ref": int(row["n_ref"]) if row.get("n_ref") is not None else -1,
     }
 
 

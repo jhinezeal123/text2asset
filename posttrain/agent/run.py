@@ -26,6 +26,8 @@ import json
 import os
 import re
 import sys
+import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image, ImageDraw
@@ -53,11 +55,41 @@ from sft import bg_aug  # noqa: E402
 BG = (226, 229, 233)
 
 
-def system_text(path: str | None = None, creature: bool = False) -> str:
+def system_text(path: str | None = None) -> str:
     """System prompt = quy ước của dự án + bảng tra ngôn ngữ do lõi Forma tự in (forma_spec, khớp đúng phiên bản)."""
     from env.forma import spec
     base = open(path or os.path.join(HERE, "prompts", "system.txt"), encoding="utf-8").read().rstrip()
+    if "# Forma-Pipe reference" in base:
+        return base + "\n"
     return base + "\n\n# Forma-Pipe reference\n" + spec().strip() + "\n"
+
+
+class OpenAIClient:
+    """Minimal OpenAI-compatible chat client over stdlib urllib."""
+
+    def __init__(self, api: str, model: str, key: str = "EMPTY", temperature: float = 0.8,
+                 max_tokens: int = 6144, timeout: int = 900):
+        self.api, self.model, self.key = api.rstrip("/"), model, key
+        self.temperature, self.max_tokens, self.timeout = temperature, max_tokens, timeout
+
+    def chat(self, messages, n: int = 1):
+        body = {"model": self.model, "messages": messages, "n": n, "temperature": self.temperature,
+                "max_tokens": self.max_tokens, "chat_template_kwargs": {"enable_thinking": False}}
+        req = urllib.request.Request(
+            self.api + "/chat/completions",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.key}"},
+        )
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    out = json.loads(r.read())
+                return [c["message"]["content"] or "" for c in out["choices"]]
+            except Exception as e:
+                if attempt == 2:
+                    print("API lỗi:", e)
+                    return [""] * n
+                time.sleep(5 * (attempt + 1))
 
 
 # ---------------------------------------------------------------------------------------------- chính sách
@@ -86,20 +118,23 @@ class ApiPolicy:
         return self.client.chat(self.messages(obs), n=1)[0]
 
 
-def _agent_obs_images(paths: list[str], size: int, ref_bg: str, seed_key: str) -> list:
-    if not ref_bg:
+def _agent_obs_images(paths: list[str], size: int, ref_bg: str, seed_key: str, n_ref: int | None = None) -> list:
+    if not paths:
+        return []
+    k = min(4, len(paths)) if n_ref is None else max(0, min(int(n_ref), len(paths)))
+    if not ref_bg or k == 0:
         return load_images(paths, size, bg=BG)
     import hashlib
-    ref_rgbas = [bg_aug.to_rgba(p) for p in paths[:4]]
+    ref_rgbas = [bg_aug.to_rgba(p) for p in paths[:k]]
     seed = int(hashlib.md5(seed_key.encode("utf-8")).hexdigest()[:8], 16)
     out = bg_aug.fixed_variant(ref_rgbas, kind=ref_bg, seed=seed, size=size)
-    if len(paths) > 4:
-        out.extend(load_images(paths[4:], size, bg=BG))
+    if len(paths) > k:
+        out.extend(load_images(paths[k:], size, bg=BG))
     return out
 
 
 class HFPolicy:
-    """Chính sách chạy trực tiếp bằng HF Transformers (batch theo lượt trên 1 GPU, mặc định Molmo3-4B)."""
+    """Chính sách chạy trực tiếp bằng HF Transformers (1 GPU hoặc pipeline 2 GPU qua --pipe-2gpu)."""
 
     def __init__(
         self,
@@ -114,29 +149,84 @@ class HFPolicy:
         max_tokens: int = 1024,
         dtype: str = "bfloat16",
         ref_bg: str = "",
+        pipe_2gpu: bool = False,
+        pipe_split: int = 18,
+        merge_adapter: bool = True,
     ):
+        import torch
+
         self.sys = sys_text
         self.size = int(img_size)
         self.batch_size = max(1, int(batch_size))
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
         self.ref_bg = ref_bg
-        self.model, self.processor = load_vlm(
-            model_name,
-            dtype=dtype,
-            attn_implementation="sdpa",
-            device_map="auto",
-            adapter_path=adapter,
-            merge_adapter=bool(adapter),
-            patch_for_train=True,
-            omit_logits_when_labels=False,
-            max_crops=max_crops,
-        )
-        self.model.eval()
-        self.processor.tokenizer.padding_side = "left"
+
+        alias = {"bf16": "bfloat16", "fp16": "float16", "fp32": "float32"}
+        resolved_dtype = alias.get(str(dtype).lower(), str(dtype).lower())
+        if resolved_dtype == "auto":
+            if torch.cuda.is_available():
+                resolved_dtype = "bfloat16" if torch.cuda.get_device_capability(0)[0] >= 8 else "float16"
+            else:
+                resolved_dtype = "float32"
+        if pipe_2gpu and torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8 and resolved_dtype == "bfloat16":
+            print("[HFPolicy] WARNING: GPU compute capability < 8.0 (T4 sm_75); switching dtype bfloat16 -> float16 for pipe_2gpu.", flush=True)
+            resolved_dtype = "float16"
+
+        do_merge = bool(adapter) and bool(merge_adapter)
+        if pipe_2gpu:
+            if torch.cuda.device_count() < 2:
+                raise RuntimeError("HFPolicy pipe_2gpu=True requires at least 2 CUDA GPUs")
+            from sft.pipe_2gpu import TwoStageMolmo3
+
+            self.model, self.processor = load_vlm(
+                model_name,
+                dtype=resolved_dtype,
+                attn_implementation="sdpa",
+                device_map=None,
+                adapter_path=adapter,
+                merge_adapter=do_merge,
+                patch_for_train=False,
+                omit_logits_when_labels=False,
+                max_crops=max_crops,
+            )
+            self._pipe = TwoStageMolmo3(
+                self.model,
+                split=int(pipe_split),
+                dev0="cuda:0",
+                dev1="cuda:1",
+                use_gc=False,
+                compute_dtype=getattr(torch, resolved_dtype),
+            )
+            self._pipe.install_two_stage_inference_forward()
+            self.model.eval()
+            self.model.config.use_cache = True
+            self.processor.tokenizer.padding_side = "left"
+            self._input_device = self._pipe.dev0
+            print(
+                f"[HFPolicy] model={model_name} adapter={adapter or '-'} dtype={resolved_dtype} "
+                f"pipe_2gpu=True split={pipe_split} merged={do_merge}",
+                flush=True,
+            )
+        else:
+            self.model, self.processor = load_vlm(
+                model_name,
+                dtype=resolved_dtype,
+                attn_implementation="sdpa",
+                device_map="auto",
+                adapter_path=adapter,
+                merge_adapter=do_merge,
+                patch_for_train=True,
+                omit_logits_when_labels=False,
+                max_crops=max_crops,
+            )
+            self._pipe = None
+            self.model.eval()
+            self.processor.tokenizer.padding_side = "left"
+            self._input_device = next(self.model.parameters()).device
 
     def _prompt_and_images(self, obs, session) -> tuple[str, list]:
-        imgs = _agent_obs_images(obs["images"], self.size, self.ref_bg, f"{session.id}_t{session.turn}")
+        imgs = _agent_obs_images(obs["images"], self.size, self.ref_bg, f"{session.id}_t{session.turn}", n_ref=obs.get("n_ref"))
         msgs = [
             {"role": "system", "content": [{"type": "text", "text": self.sys}]},
             {"role": "user", "content": [{"type": "image"}] * len(imgs) + [{"type": "text", "text": obs["text"]}]},
@@ -150,7 +240,7 @@ class HFPolicy:
             return []
         tok = self.processor.tokenizer
         pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
-        device = next(self.model.parameters()).device
+        device = self._input_device
         out_texts: list[str] = []
         for i in range(0, len(obs_list), self.batch_size):
             chunk_obs = obs_list[i : i + self.batch_size]
@@ -316,10 +406,19 @@ def _safe(x):
 
 
 def contact_sheet(s: Session, path: str, h: int = 192):
-    """Mỗi lượt một hàng: ảnh ref đầu tiên | render 45° của chương trình được chấm | overlay | nhãn lượt."""
+    """Mỗi lượt một hàng: ảnh ref đầu tiên (hoặc text card) | render 45° | overlay (nếu có) | nhãn lượt."""
     rows = []
-    ref = load_images(s.task["images"][:1], h, bg=BG)[0]
     font = _font(14)
+    ref_imgs = list(s.task.get("images") or [])
+    if ref_imgs:
+        ref = load_images(ref_imgs[:1], h, bg=BG)[0]
+    else:
+        ref = Image.new("RGB", (h, h), (242, 244, 247))
+        dr0 = ImageDraw.Draw(ref)
+        pr = str(s.task.get("prompt") or s.id)
+        dr0.text((8, 10), f"{str(s.id)[:22]}", fill=(30, 30, 30), font=font)
+        for idx, start in enumerate(range(0, min(len(pr), 110), 22)):
+            dr0.text((8, 36 + idx * 20), pr[start:start + 22], fill=(70, 70, 80), font=font)
     for rec in s.log:
         auto = rec.get("auto") or {}
         od = auto.get("out_dir") if auto.get("accepted") else rec.get("out_dir")
@@ -392,12 +491,17 @@ def main():
     ap.add_argument("--max-crops", type=int, default=DEFAULT_MAX_CROPS)
     ap.add_argument("--batch-gen", type=int, default=4, help="batch size sinh mỗi lượt cho --policy hf")
     ap.add_argument("--ref-bg", default="", help="nền ảnh ref (vd white/grey/texture; rỗng = nền xám mặc định)")
-    ap.add_argument("--dtype", default="bfloat16")
+    ap.add_argument("--dtype", default="bfloat16", help="kiểu trọng số: auto|bfloat16|float16")
+    ap.add_argument("--pipe-2gpu", action="store_true", help="chia Molmo3 qua 2 GPU bằng TwoStageMolmo3 (cho 2x T4)")
+    ap.add_argument("--pipe-split", type=int, default=18, help="vị trí chia layer cho --pipe-2gpu")
     ap.add_argument("--api-key-env", default="", help="tên biến môi trường chứa API key")
     ap.add_argument("--oracle", default="", help="jsonl {id, code} chương trình đáp án (cho --policy oracle)")
     ap.add_argument("--init-from", default="", help="jsonl {id, code}: chương trình lượt đầu thay cho model")
     ap.add_argument("--system-prompt", default="")
-    ap.add_argument("--creature-lib", action="store_true", help="bỏ qua (giữ cho lệnh cũ)")
+    ap.add_argument("--mode", choices=["full", "one_part"], default="full",
+                    help="chế độ phiên: full (viết cả bài) | one_part (mỗi lượt một bộ phận)")
+    ap.add_argument("--obs-mode", choices=["legacy", "clean"], default="legacy",
+                    help="quan sát: legacy (có overlay/điểm GT) | clean (chỉ render + Hullyeah audit + bbox)")
     ap.add_argument("--turns", type=int, default=8)
     ap.add_argument("--stages", default="shape:8")
     ap.add_argument("--no-auto", action="store_true", help="tắt bước tự động (khớp số/màu, giảm tam giác)")
@@ -428,8 +532,9 @@ def main():
         tasks += [json.loads(l) for l in open(p, encoding="utf-8") if l.strip()]
     tasks = tasks[: a.limit or None]
     cfg = SessionConfig(max_turns=a.turns, stages=parse_stages(a.stages), plateau=a.plateau, accept=a.accept,
-                        obs_maps=a.obs_maps)
+                        mode=a.mode, obs_mode=a.obs_mode, obs_maps=a.obs_maps)
     sessions = [Session(t, cfg) for t in tasks]
+    sys_prompt_path = a.system_prompt or (os.path.join(HERE, "prompts", "system_clean.txt") if a.obs_mode == "clean" else None)
     load = lambda p: {str(r["id"]): r["code"] for r in map(json.loads, open(p, encoding="utf-8")) if r}  # noqa: E731
     init = load(a.init_from) if a.init_from else {}
     if a.policy == "oracle":
@@ -437,7 +542,7 @@ def main():
     elif a.policy == "hf":
         policy = HFPolicy(
             a.model or DEFAULT_MODEL,
-            system_text(a.system_prompt or None, a.creature_lib),
+            system_text(sys_prompt_path),
             adapter=a.adapter,
             img_size=a.img_size,
             max_crops=a.max_crops,
@@ -446,13 +551,13 @@ def main():
             max_tokens=a.max_tokens,
             dtype=a.dtype,
             ref_bg=a.ref_bg,
+            pipe_2gpu=a.pipe_2gpu,
+            pipe_split=a.pipe_split,
         )
     else:
-        from search.hill_climb import Client
         key = os.environ.get(a.api_key_env, "EMPTY") if a.api_key_env else "EMPTY"
-        policy = ApiPolicy(Client(a.api, a.model, key, a.temperature, a.max_tokens),
-                           system_text(a.system_prompt or None, a.creature_lib),
-                           img_size=a.img_size)
+        policy = OpenAIClient(a.api, a.model, key, a.temperature, a.max_tokens)
+        policy = ApiPolicy(policy, system_text(sys_prompt_path), img_size=a.img_size)
     rc = RewardConfig(use_sem=not a.no_sem, rot_invariant=a.rot_invariant, mirror_invariant=a.rot_invariant)
     work = os.path.join(a.out, "render")
     with HarnessPool(workers=a.workers, work_dir=work) as pool:

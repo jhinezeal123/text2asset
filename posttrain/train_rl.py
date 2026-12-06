@@ -39,7 +39,6 @@ from algo.prompting import (clean_code, configure_vision_processor, load_images,
 from algo.rewarder import Rewarder  # noqa: E402
 from env.pool import HarnessPool  # noqa: E402
 from env.reward import RewardConfig  # noqa: E402
-from algo.code_style import summarize_styles  # noqa: E402
 from models.molmo3 import (  # noqa: E402
     DEFAULT_MAX_CROPS,
     DEFAULT_MODEL,
@@ -91,14 +90,12 @@ class TaskSampler:
         self.stats.update({k: v for k, v in st.items() if k in self.stats})
 
 
-def load_tasks(paths, with_lib_default):
+def load_tasks(paths):
     tasks = []
     for p in paths:
         for l in open(p, encoding="utf-8"):
             if l.strip():
-                t = json.loads(l)
-                t.setdefault("with_lib", with_lib_default)
-                tasks.append(t)
+                tasks.append(json.loads(l))
     return tasks
 
 
@@ -312,7 +309,6 @@ def main():
     ap.add_argument("--eval-tasks", nargs="*", default=[])
     ap.add_argument("--blender", default=None, help="bỏ qua (lõi Forma không cần Blender)")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--with-lib", action="store_true", help="mặc định cho task không ghi with_lib")
     ap.add_argument("--phases", default="rl:300")
     ap.add_argument("--mix-opd-weight", type=float, default=0.5)
     ap.add_argument("--vopd-lambda", type=float, default=1.0)
@@ -366,8 +362,8 @@ def main():
     phases = parse_phases(a.phases)
     if any(k in ("opd", "vopd", "mix") for k, _ in phases) and not a.teacher:
         raise SystemExit("pha opd/vopd/mix cần --teacher")
-    tasks = load_tasks(a.tasks, a.with_lib)
-    eval_tasks = load_tasks(a.eval_tasks, a.with_lib) if a.eval_tasks else []
+    tasks = load_tasks(a.tasks)
+    eval_tasks = load_tasks(a.eval_tasks) if a.eval_tasks else []
     log(f"{len(tasks)} task train, {len(eval_tasks)} task eval, phases={phases}")
 
     model, processor, merged_dir = load_policy(a)
@@ -413,14 +409,6 @@ def main():
         r = [s["total"] for s in sc]
         m = {"step": step, "eval_reward": float(np.mean(r)), "eval_exec": float(np.mean([s["ok"] for s in sc])),
              "eval_iou": float(np.mean([s.get("iou", 0) or 0 for s in sc]))}
-        # lưới an toàn chống thiên vị thư viện: điểm tách theo nhóm task (with_lib) + kiểu code model viết
-        for flag, tag in ((False, "plain"), (True, "lib")):
-            idx = [i for i, (t, _) in enumerate(items) if bool(t.get("with_lib")) == flag]
-            if idx:
-                m[f"eval_reward_{tag}"] = float(np.mean([r[i] for i in idx]))
-                m[f"eval_exec_{tag}"] = float(np.mean([sc[i]["ok"] for i in idx]))
-                st = summarize_styles([items[i][1] for i in idx])
-                m[f"eval_{tag}_lib_rate"], m[f"eval_{tag}_plain_rate"] = st["lib_rate"], st["plain_rate"]
         log("EVAL", m)
         metrics_f.write(json.dumps(m) + "\n"), metrics_f.flush()
 

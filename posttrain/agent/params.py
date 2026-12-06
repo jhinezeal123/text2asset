@@ -14,16 +14,12 @@ trần (`n = 4`) bị khoá, số nguyên trong lời gọi là kích thước (
 """
 from __future__ import annotations
 
-import ast
-import os
 import re
 from dataclasses import dataclass
 
-LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib", "t2a_lib.py")
-
 FROZEN_KW = {"segs", "subdivs", "mode", "levels", "n", "turns", "crease", "open_top", "closed", "faces", "edges", "axis", "metallic",
              "roughness", "color", "holes", "name", "size_px"}
-COUNT_ARG0 = {"array", "pattern_linear", "radial", "pattern_radial", "subsurf"}
+COUNT_ARG0 = {"array", "pattern_linear", "radial", "pattern_radial", "subsurf", "gear", "range"}
 COLOR_CALLS = {"color", "mat"}
 ANGLE_KW = {"rot", "start", "end", "angle"}
 ANGLE_CALLS = {"rot"}
@@ -258,17 +254,22 @@ def reduce_sides(code: str, factor: float = 0.5) -> tuple:
 
 
 # ---------------------------------------------------------------------------------------------- màu
-_COLORS = None
+PALETTE = {
+    "white": "#f2f2f2", "light grey": "#c8c8c8", "grey": "#9b9b9b", "dark grey": "#555555", "black": "#1f1f1f",
+    "red": "#c4281c", "bright red": "#e8352b", "dark red": "#7b2422", "pink": "#ff94c2", "hot pink": "#e8458b",
+    "orange": "#e07a2e", "bright orange": "#ff9a1f", "yellow": "#f5cd30", "bright yellow": "#ffe23d",
+    "gold": "#d4a72c", "lime": "#a4d13a", "green": "#4b974b", "bright green": "#3fcf4f", "dark green": "#2a5a32",
+    "olive": "#7a7f3a", "teal": "#13a39c", "cyan": "#4fd5e0", "light blue": "#9cd0f0", "sky blue": "#6aa8e0",
+    "blue": "#1f63b8", "bright blue": "#2f7cf6", "navy": "#1f2a5c", "purple": "#6b327c", "violet": "#a274e0",
+    "magenta": "#c440b5", "brown": "#7c5133", "dark brown": "#4a3022", "wood": "#a8763e", "light wood": "#d1a46a",
+    "tan": "#d7c08f", "sand": "#e3cf9a", "skin": "#f2c9a0", "stone": "#8a8a80", "slate": "#5d6670",
+    "silver": "#bcc0c6", "bronze": "#a0682d", "copper": "#b8653a", "ice": "#d4f0ff", "grass": "#5a9e3a",
+}
 
 
 def lib_colors() -> dict:
-    """Bảng tên màu (của t2a_lib, dùng khi dịch dữ liệu cũ)."""
-    global _COLORS
-    if _COLORS is None:
-        tree = ast.parse(open(LIB, encoding="utf-8").read())
-        _COLORS = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
-                       and isinstance(n.targets[0], ast.Name) and n.targets[0].id == "COLORS")
-    return _COLORS
+    """Bảng tên màu cơ bản (sRGB hex) dùng cho nhiễu màu / giải tên màu."""
+    return PALETTE
 
 
 def resolve_color(v) -> tuple | None:

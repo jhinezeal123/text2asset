@@ -1,15 +1,10 @@
-"""Multi-turn "one part per turn" SFT trainer for `allenai/Molmo3-4B` on `data/replay.py` data.
+"""Multi-turn "one part per turn" SFT trainer for `allenai/Molmo3-4B` on Forma-Pipe replay/autogen data.
 
-Applies rule R-03 at collation time: reference views (`images[:4]`) are composited onto random
+Applies rule R-03 at collation time: reference views (`images[:n_ref]`) are composited onto random
 backgrounds via `sft/bg_aug.py` (`TRAIN_MIX` for train, deterministic `EVAL_KINDS` for val) so the
-model never learns a black-background shortcut. Current-program renders (`images[4:8]`) keep the
+model never learns a black-background shortcut. Current-program renders (`images[n_ref:]`) keep the
 fixed neutral render background `(226, 229, 233)` matching `agent/run.py`, and all images in a turn
 are resized to `(img_size, img_size)` (default 378x378 for Molmo3 native crops).
-
-Anti-bias mix (`--mix-parquet`): replay data only ever shows t2a_lib programs of 5 synthetic categories, so the model
-would drift away from general bpy. A fraction (`--mix-frac`, default 0.25 when a parquet is given) of single-turn
-3DCodeData rows (packed parquet from colab/phase0/prep_sft_v2.py, mode=image) is mixed in with their own system prompt
-(`sft/prompts/image_to_3d_system_prompt.txt`) and the original SFT user prompt, images passed through unchanged.
 """
 
 from __future__ import annotations
@@ -37,8 +32,7 @@ PT = os.path.dirname(HERE)
 if PT not in sys.path:
     sys.path.insert(0, PT)
 
-from algo.code_style import style_stats  # noqa: E402
-from algo.prompting import build_user_prompt, render_template  # noqa: E402
+from algo.prompting import render_template  # noqa: E402
 from models.molmo3 import (  # noqa: E402
     DEFAULT_IMG_SIZE,
     DEFAULT_MAX_CROPS,
@@ -86,6 +80,8 @@ def _load_parquet_rows(parquet_paths: list[str]) -> tuple[list[dict], list[dict]
         table = pq.read_table(pf)
         for row in table.to_pylist():
             imgs = [bytes(b) for b in (row.get("img_bytes") or [])]
+            raw_nref = row.get("n_ref", -1)
+            n_ref = None if (raw_nref is None or int(raw_nref) < 0) else int(raw_nref)
             rec = {
                 "id": row["id"],
                 "task": row.get("task", ""),
@@ -96,6 +92,7 @@ def _load_parquet_rows(parquet_paths: list[str]) -> tuple[list[dict], list[dict]
                 "obs_text": row["obs_text"],
                 "target": row["target"],
                 "images": imgs,
+                "n_ref": n_ref,
                 "system": row.get("system", ""),
                 "raw_images": False,
             }
@@ -187,45 +184,6 @@ def load_replay_dataset(data_paths: list[str], work_dir: str) -> tuple[list[dict
     return train_rows, val_rows, sys_text
 
 
-def load_mix_rows(paths: list[str], n_train: int, n_val: int, work_dir: str, sys_text: str, *,
-                  max_est_len: int = 0, seed: int = 42) -> tuple[list[dict], list[dict]]:
-    """Single-turn general-bpy rows (3DCodeData) from packed parquet(s): mode=image rows only, images written to
-    `work_dir/mix_imgs`. Train rows come from split=train, val rows from split=eval (or train when there is none)."""
-    import pandas as pd
-
-    frames = []
-    for path in paths:
-        cols = [c for c in ("factory", "category", "split", "mode", "code_clean", "est_len", "img_bytes")]
-        frames.append(pd.read_parquet(path, columns=cols))
-    df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-    if df.empty:
-        return [], []
-    df = df[(df["mode"] == "image") & df["img_bytes"].map(lambda x: x is not None and len(x) > 0)]
-    if max_est_len > 0 and "est_len" in df:
-        df = df[df["est_len"].fillna(0) <= max_est_len]
-    recs = df.to_dict("records")
-    rng = random.Random(seed)
-    rng.shuffle(recs)
-    tr = [r for r in recs if r.get("split") != "eval"]
-    ev = [r for r in recs if r.get("split") == "eval"] or tr[n_train:]
-    img_dir = os.path.join(work_dir, "mix_imgs")
-    os.makedirs(img_dir, exist_ok=True)
-
-    def to_row(r, split):
-        fid = re.sub(r"[^A-Za-z0-9_.-]", "_", str(r["factory"]))[:80]
-        paths_ = []
-        for i, b in enumerate(list(r["img_bytes"])[:4]):
-            ip = os.path.join(img_dir, f"{fid}_{i}.webp")
-            if not os.path.exists(ip):
-                with open(ip, "wb") as f:
-                    f.write(bytes(b))
-            paths_.append(ip)
-        return {"id": f"plain_{fid}", "task": fid, "category": str(r.get("category") or ""), "turn": 0,
-                "kind": "plain_bpy", "split": split, "obs_text": build_user_prompt([os.path.basename(x) for x in paths_]),
-                "target": str(r["code_clean"]), "images": paths_, "system": sys_text, "raw_images": True}
-    return [to_row(r, "train") for r in tr[:n_train]], [to_row(r, "val") for r in ev[:n_val]]
-
-
 def _stable_seed(key: str) -> int:
     return int(hashlib.md5(key.encode("utf-8")).hexdigest()[:8], 16)
 
@@ -266,28 +224,35 @@ def prepare_turn_images(
     bg_aug_enabled: bool = True,
     ref_bg: str | None = None,
     fast_resize: bool = False,
+    n_ref: int | None = None,
 ) -> list[Image.Image]:
     """Prepare uniform `(img_size, img_size)` RGB images for a replay turn.
 
-    - `img_paths[:4]` are reference views (RGBA): random train bg/framing or deterministic val bg.
-    - `img_paths[4:8]` (if present) are current-program renders (RGBA): composited on `RENDER_BG`.
-    - `img_paths[8:]` (if present) is overlay (RGB): resized cleanly to `(img_size, img_size)`.
+    - `img_paths[:k]` (`k = min(4, len)` if `n_ref is None` else `n_ref`) are reference views (RGBA):
+      random train bg/framing or deterministic val bg.
+    - `img_paths[k:k+4]` (if present) are current-program renders (RGBA): composited on `RENDER_BG`.
+    - `img_paths[k+4:]` (if present) is overlay (RGB): resized cleanly to `(img_size, img_size)`.
     """
-    ref_paths = img_paths[:4]
-    ref_rgbas = [bg_aug.to_rgba(p) for p in ref_paths]
-    if is_train and bg_aug_enabled:
-        local_rng = rng if rng is not None else random.Random(_stable_seed(seed_key))
-        ref_imgs, _ = bg_aug.augment_views(ref_rgbas, local_rng, cfg=bg_aug.AugConfig(size=img_size))
+    k = min(4, len(img_paths)) if n_ref is None else max(0, min(int(n_ref), len(img_paths)))
+    ref_paths = img_paths[:k]
+    if ref_paths:
+        ref_rgbas = [bg_aug.to_rgba(p) for p in ref_paths]
+        if is_train and bg_aug_enabled:
+            local_rng = rng if rng is not None else random.Random(_stable_seed(seed_key))
+            ref_imgs, _ = bg_aug.augment_views(ref_rgbas, local_rng, cfg=bg_aug.AugConfig(size=img_size))
+        else:
+            det_seed = _stable_seed(seed_key)
+            kind = ref_bg or bg_aug.EVAL_KINDS[det_seed % len(bg_aug.EVAL_KINDS)]
+            ref_imgs = bg_aug.fixed_variant(ref_rgbas, kind=kind, seed=det_seed, size=img_size)
     else:
-        det_seed = _stable_seed(seed_key)
-        kind = ref_bg or bg_aug.EVAL_KINDS[det_seed % len(bg_aug.EVAL_KINDS)]
-        ref_imgs = bg_aug.fixed_variant(ref_rgbas, kind=kind, seed=det_seed, size=img_size)
+        ref_imgs = []
 
     resamp = Image.Resampling.BILINEAR if fast_resize else Image.Resampling.LANCZOS
     out = list(ref_imgs)
-    for p in img_paths[4:8]:
+    rest = img_paths[k:]
+    for p in rest[:4]:
         out.append(_composite_fixed(p, img_size, RENDER_BG, fast=fast_resize))
-    for p in img_paths[8:]:
+    for p in rest[4:]:
         with _open_image(p) as im:
             rgb = im.convert("RGB")
             if rgb.size != (img_size, img_size):
@@ -468,6 +433,7 @@ class ReplayCollator:
                     rng=rng if is_train else None,
                     bg_aug_enabled=self.bg_aug_enabled,
                     fast_resize=is_train,
+                    n_ref=ex.get("n_ref"),
                 )
             msgs = build_sft_messages(ex, self.sys_text, len(imgs))
             texts.append(render_template(self.processor, msgs, add_generation_prompt=False))
@@ -611,8 +577,7 @@ def run_eval_gen(model, processor, val_rows: list[dict], sys_text: str, *, img_s
                     "kind": row["kind"],
                     "target": row["target"],
                     "pred": gen_txt,
-                    "valid_directive": ("bpy" in gen_txt) if row["kind"] == "plain_bpy" else _check_replay_reply(gen_txt),
-                    "style": style_stats(gen_txt)["style"],
+                    "valid_directive": _check_replay_reply(gen_txt),
                 }
             )
     finally:
@@ -623,13 +588,7 @@ def run_eval_gen(model, processor, val_rows: list[dict], sys_text: str, *, img_s
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
     valid_rate = sum(r["valid_directive"] for r in results) / max(1, len(results))
     log(f"eval_gen: {len(results)} samples, valid_directive={valid_rate:.2%} -> {out_path}")
-    plain = [r for r in results if r["kind"] == "plain_bpy"]
-    stats = {"eval_gen_n": len(results), "eval_gen_valid_rate": valid_rate}
-    if plain:  # lưới an toàn: trên prompt 3DCodeData, model còn viết bpy thuần hay chuyển sang t2a_lib?
-        stats["plain_prompt_lib_rate"] = sum(r["style"] in ("lib", "mixed") for r in plain) / len(plain)
-        stats["plain_prompt_plain_rate"] = sum(r["style"] in ("plain", "mixed") for r in plain) / len(plain)
-        log(f"eval_gen plain prompts: {stats}")
-    return stats
+    return {"eval_gen_n": len(results), "eval_gen_valid_rate": valid_rate}
 
 
 def main() -> None:
@@ -675,10 +634,6 @@ def main() -> None:
     ap.add_argument("--eval-gen", type=int, default=8)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--mix-parquet", nargs="*", default=[],
-                    help="packed parquet 3DCodeData (prep_sft_v2.py) để trộn dòng bpy thuần chống thiên vị t2a_lib")
-    ap.add_argument("--mix-frac", type=float, default=0.25, help="tỉ lệ dòng bpy thuần trong tập train sau khi trộn")
-    ap.add_argument("--mix-sys", default=os.path.join(HERE, "prompts", "image_to_3d_system_prompt.txt"))
     ap.add_argument("--pipe-2gpu", action="store_true", help="2-stage 1F1B pipeline parallelism across 2 GPUs")
     ap.add_argument("--pipe-split", type=int, default=18, help="decoder layer index splitting GPU 0 and GPU 1")
     ap.add_argument("--pipe-in-flight", type=int, default=2, help="max overlapping micro-batches in 1F1B pipeline")
@@ -753,18 +708,6 @@ def main() -> None:
         val_rows = _stratified_slice(val_rows, a.max_val, random.Random(a.seed))
     if not train_rows:
         raise RuntimeError("No training rows loaded from --data")
-    if a.mix_parquet and a.mix_frac > 0:
-        frac = min(a.mix_frac, 0.9)
-        n_mix = int(round(frac / (1 - frac) * len(train_rows)))
-        n_mix_val = max(4, int(round(frac * len(val_rows)))) if val_rows else 4
-        with open(a.mix_sys, encoding="utf-8") as f:
-            mix_sys = f.read().strip()
-        mix_tr, mix_val = load_mix_rows(a.mix_parquet, n_mix, n_mix_val, a.work, mix_sys, max_est_len=a.max_len,
-                                        seed=a.seed)
-        train_rows += mix_tr
-        val_rows += mix_val
-        rng.shuffle(train_rows)
-        log(f"mix bpy thuần: +{len(mix_tr)} train, +{len(mix_val)} val (frac {frac})")
     log(f"dataset: train={len(train_rows)}, val={len(val_rows)}, model={a.model}")
 
     has_cuda = torch.cuda.is_available()

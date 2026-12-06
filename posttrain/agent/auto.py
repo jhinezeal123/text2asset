@@ -4,8 +4,8 @@
   2. khớp tham số       : tìm kiếm mẫu (pattern search, không ngẫu nhiên) trên các hằng số liên tục của bộ phận vừa sửa
                           (rồi các bộ phận lệch nhiều nhất) theo điểm render rẻ (IoU bóng đổ + F-score, 128 px, 1 sample);
                           giá trị tốt nhất được ghi thẳng vào code
-  3. khớp màu           : mỗi vật liệu t2a_lib: màu mới = màu tham chiếu ở cùng pixel ÷ hệ số chiếu sáng ước lượng
-                          (render tuyến tính theo albedo, cùng đèn), ghi thẳng vào color=… — 1–2 lượt
+  3. khớp màu           : mỗi vật liệu Forma: màu mới = màu tham chiếu ở cùng pixel ÷ hệ số chiếu sáng ước lượng
+                          (render tuyến tính theo albedo, cùng đèn), ghi thẳng vào color(...) / color=(...) — 1–2 lượt
 Mỗi bước chỉ được nhận khi điểm đầy đủ không giảm.
 
 Viết dạng generator: `yield (kind, [code])` → nhận lại [kết quả]; kind = "fit" (điểm rẻ) | "full" (điểm đầy đủ +
@@ -205,8 +205,7 @@ _MAT = re.compile(r"^t2a_([0-9a-f]{6})_(\w+?)(?:\.\d+)?$")
 def fit_colors(target_dir: str, cand_dir: str, res: dict, score: dict, min_px: int = 30) -> dict:
     """{tên bộ phận: {rgb8 cũ: '#rrggbb' mới}} — khớp theo từng cặp (bộ phận, vật liệu), để các bộ phận dùng chung một
     màu tạm (vd cùng xám) vẫn nhận màu riêng. Màu mới = màu tham chiếu ở cùng pixel ÷ hệ số chiếu sáng (render tuyến
-    tính theo albedo, cùng đèn). Màu cũ của vật liệu lấy từ bảng vật liệu harness ghi (Base Color của Principled BSDF)
-    nên chạy được cho cả t2a_lib lẫn bpy thuần; vật liệu phát sáng (neon/emission) và không đọc được màu thì bỏ qua."""
+    tính theo albedo, cùng đèn). Màu cũ đọc từ bảng vật liệu Forma; vật liệu phát sáng (emission) và không đọc được màu thì bỏ qua."""
     from PIL import Image
 
     from env.reward import _view_index
@@ -377,7 +376,7 @@ def drive(jobs: dict, evaluators: dict, log=None) -> dict:
 
 
 def repair(prog: Program, names: list) -> tuple:
-    """Sửa máy móc các khối vừa đổi + thêm import t2a_lib nếu thiếu. Trả về (prog, ghi chú)."""
+    """Sửa máy móc các khối vừa đổi trong mã Forma. Trả về (prog, ghi chú)."""
     p, notes = prog.copy(), []
     parts = []
     for n, b in p.parts:

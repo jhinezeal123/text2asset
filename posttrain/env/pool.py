@@ -7,7 +7,6 @@
 - Job có thể truyền "code" (chuỗi Forma); pool ghi bản sao ra <out_dir>/program.forma để tra lại.
 - "out_dir" mặc định: <work_dir>/<key> (giữ lại cho reward đọc ảnh/điểm; caller tự dọn).
 - Timeout: fuel của wasm (tất định) + hạn chót của supervisor; tiến trình chết → dựng pool mới, job báo WORKER_CRASH.
-- BlenderPool là tên cũ (giữ để các chỗ gọi cũ chạy được); tham số blender/threads/lib_dir bị bỏ qua.
 """
 from __future__ import annotations
 
@@ -155,9 +154,6 @@ class HarnessPool:
 
     def __exit__(self, *a):
         self.close()
-
-
-BlenderPool = HarnessPool
 
 
 def _safe(key: str) -> str:

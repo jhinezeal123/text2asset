@@ -33,3 +33,6 @@ results/
 posttrain/env/_forma/
 # Hullyeah wasm (MIT/Apache-2.0, tải bằng python posttrain/env/hullyeah.py --fetch)
 posttrain/env/_hullyeah/
+
+# Generated sample pairs
+dataset/

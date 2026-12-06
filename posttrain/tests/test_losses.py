@@ -2,7 +2,9 @@
 import os
 import sys
 
-import torch
+import pytest
+
+torch = pytest.importorskip("torch")
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from algo.losses import (LossConfig, group_advantages, kl_k3, opd_advantage, policy_loss,  # noqa: E402

@@ -309,6 +309,12 @@ def test_replay_turn_images_bg_aug_and_uniform_size(tmp_path):
     assert min(val_a[0].getpixel((2, 2))) >= 235
     assert np.array_equal(np.asarray(val_a[0]), np.asarray(val_b[0]))
 
+    # Variable n_ref: 0 ref (only 4 renders on RENDER_BG) and 1 ref (1 augmented ref + 4 renders)
+    zero_ref = prepare_turn_images(paths[4:8], is_train=True, img_size=DEFAULT_IMG_SIZE, seed_key="txt_0_t1", n_ref=0)
+    assert len(zero_ref) == 4 and zero_ref[0].getpixel((2, 2)) == (226, 229, 233)
+    one_ref = prepare_turn_images([paths[0]] + paths[4:8], is_train=False, img_size=DEFAULT_IMG_SIZE, seed_key="one_t1", ref_bg="white", n_ref=1)
+    assert len(one_ref) == 5 and min(one_ref[0].getpixel((2, 2))) >= 235 and one_ref[1].getpixel((2, 2)) == (226, 229, 233)
+
 
 def test_replay_collator_masking_left_pad(tmp_path):
     paths = []
@@ -671,3 +677,92 @@ def test_patch_molmo3_model_batched_loss_gc_and_lora():
 
     out_nc = m(input_ids=torch.tensor([[2, 10, 11]]), use_cache=False)
     assert out_nc.past_key_values is None and "cache" not in out_nc
+
+
+def test_pack_parquet_and_sft_replay_loads_rgba_parquet_with_bg_aug(tmp_path):
+    import io
+    import pyarrow.parquet as pq
+    from data.pack_parquet import convert_tar_or_dir, write_parquet_shards
+    from sft.sft_replay import load_replay_dataset
+
+    img_dir = tmp_path / "ds_dir" / "images" / "cad"
+    img_dir.mkdir(parents=True)
+    webp_bytes = []
+    for i in range(4):
+        ip = img_dir / f"v_{i}.webp"
+        arr = np.zeros((64, 64, 4), dtype=np.uint8)
+        arr[16:48, 16:48] = (40 + i * 20, 160, 80, 255)
+        Image.fromarray(arr, "RGBA").save(ip, "WEBP")
+        webp_bytes.append(ip.read_bytes())
+
+    ov_p = img_dir / "ov.png"
+    Image.new("RGB", (64, 64), (200, 200, 200)).save(ov_p)
+
+    ds_dir = tmp_path / "ds_dir"
+    (ds_dir / "system.txt").write_text("REPLAY_SYS", encoding="utf-8")
+    ds_rows = [
+        {
+            "id": "cad_0",
+            "task": "cad_0",
+            "source": "autogen_forma_v1",
+            "category": "cad_assembly",
+            "turn": 1,
+            "kind": "add",
+            "split": "train",
+            "obs_text": "Turn 2 observation",
+            "images": [f"images/cad/v_{i}.webp" for i in range(4)] * 2 + ["images/cad/ov.png"],
+            "target": "# @part housing\nhousing = box(1, 1, 1) | color(0.7, 0.2, 0.2)",
+        },
+        {
+            "id": "text_0",
+            "task": "text_0",
+            "source": "autogen_forma_v1",
+            "category": "vessel_organic",
+            "turn": 0,
+            "kind": "first",
+            "split": "val",
+            "system": "CUSTOM_FORMA_SYS",
+            "obs_text": "Build a vase",
+            "images": [],
+            "target": "# @part body\nbody = cyl(0.3, 0.8) | color(0.8, 0.8, 0.7)",
+        },
+    ]
+    (ds_dir / "dataset.jsonl").write_text("\n".join(json.dumps(r) for r in ds_rows) + "\n", encoding="utf-8")
+
+    pq_dir = tmp_path / "pq"
+    res = convert_tar_or_dir(str(ds_dir), str(pq_dir), prefix="test_mix", shard_rows=1)
+    assert res["rows"] == 2 and res["missing_images"] == 0 and len(res["shards"]) == 2
+
+    t0 = pq.read_table(res["shards"][0]).to_pylist()[0]
+    with Image.open(io.BytesIO(t0["img_bytes"][0])) as im:
+        assert im.mode == "RGBA" and int(np.asarray(im.getchannel("A")).min()) == 0
+
+    extra = write_parquet_shards([
+        {"id": "qa_direct", "obs_text": "Q", "target": "# @part a\na = box(1, 1, 1)", "img_bytes": [], "img_names": [], "n_ref": 0},
+        {"id": "one_ref", "obs_text": "Img", "target": "# @part a\na = box(1, 1, 1)", "img_bytes": webp_bytes[:1], "img_names": ["v_0.webp"], "n_ref": 1},
+    ], str(tmp_path / "pq_single"), prefix="single", shard_rows=10)
+    assert pq.read_table(extra[0]).num_rows == 2
+    tr_s, _, _ = load_replay_dataset([str(tmp_path / "pq_single")], str(tmp_path / "work_single"))
+    by_id_s = {r["id"]: r for r in tr_s}
+    assert by_id_s["qa_direct"]["n_ref"] == 0 and by_id_s["one_ref"]["n_ref"] == 1
+
+    tr, va, sys_txt = load_replay_dataset([str(pq_dir)], str(tmp_path / "work"))
+    assert len(tr) == 1 and len(va) == 1
+    assert tr[0]["system"] == "REPLAY_SYS" and tr[0]["raw_images"] is False and len(tr[0]["images"]) == 9 and tr[0]["n_ref"] is None
+    assert va[0]["system"] == "CUSTOM_FORMA_SYS" and va[0]["images"] == []
+
+    proc = _Molmo3ProcessorFake()
+    coll = ReplayCollator(
+        proc,
+        sys_txt,
+        compute_response_marker(proc),
+        collect_special_ids(proc),
+        img_size=378,
+        max_len=4096,
+        bg_aug_enabled=True,
+    )
+    for r in tr + va:
+        r["is_train"] = (r["split"] == "train")
+    batch = coll(tr + va)
+    assert batch["labels"].shape == batch["input_ids"].shape
+    assert len(proc.last_images) == 9

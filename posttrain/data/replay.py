@@ -1,24 +1,22 @@
-"""Dữ liệu "mỗi lượt một bộ phận" bằng cách PHÁT LẠI chương trình sinh sẵn (gen_assets) qua harness thật.
+"""Dữ liệu "mỗi lượt một bộ phận" bằng cách PHÁT LẠI chương trình Forma-Pipe (`data/autogen_forma.py` hoặc jsonl) qua harness thật.
 
-Lõi Forma: chương trình gen_assets (t2a_lib) được dịch sang Forma (compile/t2a_forma) trước khi phát lại; nhãn, bản
-"như model viết" và lượt hỏng đều là mã Forma. --from-parquet phát lại đúng các task của parquet pilot cũ.
-
-Mỗi chương trình đáp án (đã chia `# @part`) thành một phiên Session(mode="one_part"). Ở mỗi lượt, chính sách phát lại:
+Mỗi chương trình đáp án (đã chia `# @part`) thành một phiên `Session(mode="one_part")`. Ở mỗi lượt, chính sách phát lại:
   - ghi NHÃN = việc chuyên gia nên làm ở trạng thái đang thấy (bộ phận kế tiếp với số và màu đúng, sửa, xoá, done);
   - nhưng GỬI vào harness một phiên bản "như model thật": số lệch nhẹ ±3–15%, đôi khi màu gần đúng → các bộ phận đã
     dựng trong quan sát không bao giờ hoàn hảo (giống lúc chạy thật, harness khớp số không về đúng 100%).
   - Mỗi chương trình có một lượt HỎNG: một bộ phận bị lệch nặng/đổi hình, hoặc thêm một bộ phận thừa. Lượt sau đó
-    nhãn là sửa đúng bộ phận đó (`fix`) hoặc xoá nó (`delete`) → model học đọc overlay để sửa.
-Loại mẫu: first | add | fix | delete | done. Quan sát (văn bản + 4 ref + 4 render + overlay) do harness dựng thật.
+    nhãn là sửa đúng bộ phận đó (`fix`) hoặc xoá nó (`delete`) → model học sửa theo quan sát.
+Loại mẫu: first | add | fix | delete | done.
 
-  python data/replay.py --out OUT [--n-per-cat 50] [--cats car,house,tree,chest,sword] [--workers 4]
-  python data/replay.py --out OUT --from-parquet data/datasets/bpy_v2/pilot_v2_part_000.parquet,... --no-sem
+  python data/replay.py --out OUT [--n-per-family 20] [--workers 4] [--obs-mode clean]
+  python data/replay.py --out OUT --sample-dir dataset/sample [--workers 8]
+  python data/replay.py --out OUT --programs-jsonl path/to/programs.jsonl
 
 Đầu ra OUT/:
   programs.jsonl       chương trình đáp án (kể cả mẫu bị loại, kèm lý do)
-  dataset.jsonl        mỗi lượt một mẫu: obs_text, images (đường dẫn tương đối, webp có alpha), target, kind, …
-  system.txt           system prompt dùng lúc chạy (ghép với obs_text khi train)
-  images/<task>/...    ảnh webp (ref + render + overlay; nền trong suốt → ghép nền ngẫu nhiên lúc train, R-03)
+  dataset.jsonl        mỗi lượt một mẫu: obs_text, images (đường dẫn tương đối, webp có alpha), target, n_ref, …
+  system.txt           system prompt dùng lúc chạy
+  images/<task>/...    ảnh webp (ref + render; nền trong suốt → ghép nền ngẫu nhiên lúc train, R-03)
   gallery_<cat>.png    lưới ảnh target từng loại; sheet_<id>.png vài phiên mẫu; summary.md (số lượng, thời gian)
 """
 from __future__ import annotations
@@ -42,7 +40,7 @@ sys.path.insert(0, HERE)
 from agent.params import _splice, color_sites, find_literals, fmt, lib_colors, resolve_color, rewrite  # noqa: E402
 from agent.program import Program  # noqa: E402
 
-SOURCE = "gen_assets_v1+replay_forma_v1"
+SOURCE = "autogen_forma_v1+replay_v1"
 EXTRA_NAMES = ["extra", "decor", "panel", "knob", "fin", "post", "block", "cap", "plate", "stub"]
 EXTRA_COLORS = ["red", "blue", "yellow", "lime", "orange", "purple", "white", "black", "teal", "hot pink"]
 # hình đơn đầu khối: `name = box(a, b, c` | `cyl(r, h` | `sphere(r` (đối số vị trí là số)
@@ -53,16 +51,42 @@ SWAP_DROP = re.compile(r""",\s*(segs|axis)\s*=\s*("[^"]*"|'[^']*'|[-\w.]+)""")
 PIPE_DROP = re.compile(r"\s*\|\s*bevel\([^()]*\)")
 
 
-def forma_program(cat: str, seed: int, t2a_code: str | None = None) -> dict | None:
-    """Chương trình gen_assets (t2a_lib) → Forma (compile/t2a_forma), giữ id/category/style/license. None nếu lỗi."""
-    from compile.driver import compile_program
-    from gen_assets import generate
-    g = generate(cat, seed)
-    src = t2a_code if t2a_code is not None else g["code"]
-    c = compile_program(src)
-    if not c["ok"]:
-        return None
-    return dict(g, code=c["code"], parts=c["parts"], t2a_code=src)
+def load_programs(families: list[str], n_per_family: int, seed: int = 0, programs_jsonl: str = "",
+                  sample_dir: str = "") -> list[dict]:
+    """Nạp chương trình Forma từ `--sample-dir`, `--programs-jsonl`, hoặc sinh trực tiếp bằng `data/autogen_forma.py`."""
+    if sample_dir:
+        from data.sample_store import load_sample_dir
+        return load_sample_dir(sample_dir)
+    out = []
+    if programs_jsonl:
+        with open(programs_jsonl, encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                p = Program.parse(r["code"])
+                out.append({
+                    "id": str(r["id"]),
+                    "category": str(r.get("category") or r.get("family") or "forma"),
+                    "style": str(r.get("style") or "forma"),
+                    "code": r["code"],
+                    "parts": r.get("parts") or p.names,
+                    "license": str(r.get("license") or "CC0-1.0"),
+                })
+        return out
+    from data.autogen_forma import generate_one
+    for fam in families:
+        for i in range(n_per_family):
+            g = generate_one(fam, seed + i)
+            out.append({
+                "id": g["id"],
+                "category": g["family"],
+                "style": "forma",
+                "code": g["code"],
+                "parts": g["parts"],
+                "license": "CC0-1.0",
+            })
+    return out
 
 
 # ---------------------------------------------------------------------------------------------- biến đổi mã
@@ -111,12 +135,13 @@ def _swap(line: str, rng: random.Random) -> str | None:
         r, h = nums[0], 2 * nums[0]
     new = rng.choice([k for k in ("box", "cyl", "sphere") if k != kind])
     f = lambda x: fmt(x, False)  # noqa: E731
-    call = {"box": f"box({f(2 * r)}, {f(2 * r)}, {f(h)}", "cyl": f"cyl({f(r)}, {f(h)}",
-            "sphere": f"sphere({f(max(r, h / 2))}"}[new]
-    rest = line[m.end():]
-    out = head + call + rest
-    out = SWAP_DROP.sub("", out)
-    return PIPE_DROP.sub("", out)
+    rest = SWAP_DROP.sub("", line[m.end():])
+    call = {
+        "box": f"box({f(2 * r)}, {f(2 * r)}, {f(h)}",
+        "cyl": f"cyl({f(r)}, {f(h)}, segs=12",
+        "sphere": f"sphere({f(max(r, h / 2))}, segs=12",
+    }[new]
+    return PIPE_DROP.sub("", head + call + rest)
 
 
 def heavy(body: str, rng: random.Random, lo: float = 0.35, hi: float = 0.6, swap_p: float = 0.3) -> str | None:
@@ -311,8 +336,9 @@ def export(sessions: list, policy: ReplayPolicy, meta: dict, out_dir: str, store
                 continue
             row = {"id": f"{s.id}_t{rec['turn']:02d}", "task": s.id, "category": m.get("category"),
                    "style": m.get("style"), "turn": rec["turn"], "kind": lab["kind"], "split": split_of(s.id),
-                   "obs_text": rec["obs_text"], "images": imgs, "target": lab["target"],
-                   "score_before": rec.get("total_before"), "source": SOURCE, "license": m.get("license", "CC0-1.0")}
+                   "obs_text": rec["obs_text"], "images": imgs, "n_ref": len(s.task.get("images") or []),
+                   "target": lab["target"], "score_before": rec.get("total_before"),
+                   "source": SOURCE, "license": m.get("license", "CC0-1.0")}
             if lab["emitted"] != lab["target"]:
                 row["emitted"] = lab["emitted"]
                 row["emitted_score"] = rec.get("total")
@@ -435,38 +461,16 @@ def summarize(a, programs, rejected, tasks, sessions, rows, timing, store, out_d
 
 
 # ---------------------------------------------------------------------------------------------- main
-def programs_from_parquet(paths: list) -> tuple[list, list]:
-    """Parquet pilot cũ (mỗi dòng một lượt, nhãn t2a_lib) → chương trình Forma của từng task.
-    Đáp án = mã của các nhãn first/add theo thứ tự lượt (nhãn luôn là mã đúng, kể cả lượt hỏng); id dạng <loại>_<seed>."""
-    import pyarrow.parquet as pq
-    turns = defaultdict(list)
-    for path in paths:
-        t = pq.read_table(path, columns=["task", "turn", "kind", "target", "category", "license"])
-        for r in t.to_pylist():
-            turns[r["task"]].append(r)
-    programs, bad = [], []
-    for task, rows in sorted(turns.items()):
-        rows.sort(key=lambda r: r["turn"])
-        body = "".join(r["target"].rstrip("\n") + "\n" for r in rows if r["kind"] in ("first", "add"))
-        body = re.sub(r"^\s*from\s+t2a_lib\s+import\s+\*\s*\n", "", body, flags=re.M)
-        cat, seed = task.rsplit("_", 1)
-        fp = forma_program(cat, int(seed), "from t2a_lib import *\n" + body)
-        if fp is None or fp["id"] != task:
-            bad.append(task)
-            continue
-        fp["license"] = rows[0].get("license") or fp.get("license")
-        programs.append(fp)
-    return programs, bad
-
-
 def main():
-    from gen_assets import GENERATORS
+    from data.autogen_forma import FAMILIES
     ap = argparse.ArgumentParser()
-    ap.add_argument("--blender", default=None, help="bỏ qua (lõi Forma không cần Blender)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--work", default="", help="thư mục render tạm (mặc định OUT/_work)")
-    ap.add_argument("--n-per-cat", type=int, default=50)
-    ap.add_argument("--cats", default=",".join(GENERATORS))
+    ap.add_argument("--n-per-family", type=int, default=20)
+    ap.add_argument("--families", default=",".join(FAMILIES))
+    ap.add_argument("--programs-jsonl", default="", help="tùy chọn: nạp sẵn danh sách chương trình Forma jsonl")
+    ap.add_argument("--sample-dir", default="", help="tùy chọn: nạp các cặp đã kiểm định trong dataset/sample/")
+    ap.add_argument("--obs-mode", choices=["clean", "legacy"], default="clean")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--res", type=int, default=256)
@@ -475,12 +479,10 @@ def main():
     ap.add_argument("--auto", action="store_true", help="bật bước tự động sau mỗi lượt (chậm hơn nhiều)")
     ap.add_argument("--turns", type=int, default=12, help="ngân sách lượt mỗi phiên (≥ số bộ phận + 3)")
     ap.add_argument("--sheets", type=int, default=2, help="số sheet phiên mẫu mỗi loại chép ra OUT")
-    ap.add_argument("--from-parquet", default="", help="phát lại đúng các task của parquet pilot cũ (t2a_lib), "
-                                                       "đáp án lấy từ nhãn first/add rồi dịch sang Forma")
     a = ap.parse_args()
 
     from agent.auto import AutoConfig
-    from agent.run import fit_config, run_sessions
+    from agent.run import fit_config, run_sessions, system_text
     from agent.session import Session, SessionConfig
     from algo.rewarder import Rewarder
     from env.pool import HarnessPool
@@ -496,17 +498,9 @@ def main():
         except ImportError:
             a.no_sem = True
             print("WARN không có torch/transformers → bỏ DINO", flush=True)
-    if a.from_parquet:
-        programs, bad = programs_from_parquet(a.from_parquet.split(","))
-        a.cats = ",".join(dict.fromkeys(p["category"] for p in programs))
-    else:
-        programs, bad = [], []
-        for c in a.cats.split(","):
-            for i in range(a.n_per_cat):
-                fp = forma_program(c, a.seed + i)
-                (programs.append(fp) if fp else bad.append(f"{c}_{a.seed + i:05d}"))
-    if bad:
-        print(f"WARN {len(bad)} chương trình không dịch được sang Forma: {bad[:5]}", flush=True)
+    families = [x.strip() for x in a.families.split(",") if x.strip()]
+    programs = load_programs(families, a.n_per_family, a.seed, a.programs_jsonl, sample_dir=a.sample_dir)
+    rejected = []
     by_id = {p["id"]: p for p in programs}
     timing = {}
     with HarnessPool(workers=a.workers, work_dir=work) as pool:
@@ -533,7 +527,8 @@ def main():
         for t in tasks:
             # ngân sách lượt cố định (như lúc chạy thật), không để "Turn k/N" lộ số bộ phận
             n = max(a.turns, len(by_id[t["id"]]["parts"]) + 3)
-            cfg = SessionConfig(max_turns=n, stages=(("shape", n),), plateau=99, accept="always", mode="one_part")
+            cfg = SessionConfig(max_turns=n, stages=(("shape", n),), plateau=99, accept="always",
+                                mode="one_part", obs_mode=a.obs_mode)
             sessions.append(Session(t, cfg))
         policy = ReplayPolicy({t["id"]: by_id[t["id"]]["code"] for t in tasks}, seed=a.seed)
         rc = RewardConfig(use_sem=not a.no_sem)
@@ -560,11 +555,12 @@ def main():
     with open(os.path.join(a.out, "programs.jsonl"), "w", encoding="utf-8") as f:
         for p in programs:
             f.write(json.dumps(dict(p, rejected=rej.get(p["id"])), ensure_ascii=False) + "\n")
-    from agent.run import system_text
+    sys_path = os.path.join(PT, "agent", "prompts", "system_clean.txt") if a.obs_mode == "clean" else None
     with open(os.path.join(a.out, "system.txt"), "w", encoding="utf-8") as f:
-        f.write(system_text())
+        f.write(system_text(sys_path))
+    cats = sorted({t["meta"]["category"] for t in tasks})
     by_cat_first = []
-    for c in a.cats.split(","):
+    for c in cats:
         ct = [t for t in tasks if t["meta"]["category"] == c]
         if ct:
             by_cat_first.append(ct[0])

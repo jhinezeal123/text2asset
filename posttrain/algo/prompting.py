@@ -1,11 +1,7 @@
-"""Định dạng prompt — GIỮ KHỚP với colab/phase0/sft_gpu.py (build_user_prompt/render_template/configure_vision_processor)
-và colab/phase0/eval_adapter.py (clean_code), để RL bắt đầu đúng phân phối của adapter SFT.
-Khác biệt duy nhất (tuỳ chọn): nối tài liệu creature_lib vào cuối system prompt khi task cho phép thư viện."""
+"""Định dạng prompt, tải ảnh và trích mã Forma-Pipe sạch cho Molmo3 SFT / RL / inference."""
 from __future__ import annotations
 
-import os
 import re
-import sys
 
 from PIL import Image
 
@@ -16,34 +12,24 @@ from models.molmo3 import (  # noqa: E402
     turn_end_token,
 )
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
-from api_doc import api_doc  # noqa: E402
-
 IMG_SIZE = DEFAULT_IMG_SIZE
-
-LIB_HEADER = ("\n\nA helper library is available inside the sandbox. Prefer it for organic creatures; plain bpy/bmesh "
-              "is still allowed and can be mixed in (e.g. extra parts, props, terrain).\n")
 
 
 # SFT (sft_gpu.SFTCollator) LUÔN ghi tên ảnh theo IMG_NAMES của 3DCodeData, bất kể nguồn ảnh thật → giữ nguyên ở đây
 SFT_VIEW_NAMES = ["Image_005.png", "Image_015.png", "Image_025.png", "Image_035.png"]
 
 
-def build_user_prompt(view_names: list[str], lang: str = "bpy") -> str:
-    """Chỉ số lượng ảnh là quan trọng; tên thật (color_045.png…) được thay bằng tên chuẩn lúc SFT.
-    lang="forma": lõi mới (Forma-Pipe); mặc định "bpy" giữ nguyên prompt cũ cho các công cụ dữ liệu bpy."""
+def build_user_prompt(view_names: list[str], lang: str = "forma") -> str:
+    """Tạo user prompt chuẩn từ số lượng/tên ảnh tham chiếu cho Forma-Pipe."""
     n = len(view_names)
     names = SFT_VIEW_NAMES[:n] if n <= len(SFT_VIEW_NAMES) else [v.replace(".webp", ".png") for v in view_names]
     vlist = ", ".join(names)
-    if lang == "forma":
-        return ("Reconstruct the object shown in the following reference image(s) as a Forma-Pipe program. "
-                f"Treat all images as views of the SAME object.\n\n[reference images: {vlist}]")
-    return ("Reconstruct the object shown in the following reference image(s) as a Blender 5.0 Python script. "
+    return ("Reconstruct the object shown in the following reference image(s) as a Forma-Pipe program. "
             f"Treat all images as views of the SAME object.\n\n[reference images: {vlist}]")
 
 
-def system_prompt(base: str, with_lib: bool) -> str:
-    return base + (LIB_HEADER + api_doc() if with_lib else "")
+def system_prompt(base: str, with_lib: bool = False) -> str:
+    return base
 
 
 def make_msgs(sys_text: str, view_names: list[str], n_images: int, extra_user: str = "", lang: str = "forma"):
